@@ -67,17 +67,29 @@ export function readCustomLuteVersion() {
   }
 }
 
+function stripHostPort(entry) {
+  if (entry.startsWith("[")) {
+    const end = entry.indexOf("]");
+    return end > 0 ? entry.slice(1, end) : entry;
+  }
+  return entry.split(":")[0];
+}
+
 export function loadConfig(overrides = {}) {
-  const envHosts = (process.env.NOTES_ALLOWED_HOSTS || "")
+  const envHostEntries = (process.env.NOTES_ALLOWED_HOSTS || "")
     .split(",")
     .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const envHostnames = envHostEntries.map(stripHostPort).filter(Boolean);
+  const overrideHostnames = (overrides.allowedHosts ?? [])
+    .map((s) => stripHostPort(String(s).trim().toLowerCase()))
     .filter(Boolean);
 
   const frameAncestors = overrides.frameAncestors ?? [
     "'self'",
     "http://127.0.0.1:30141",
     "http://localhost:30141",
-    ...envHosts.map((h) => `https://${h}`),
+    ...envHostEntries.map((h) => `https://${h}`),
   ];
   const parentOrigins = [...new Set(frameAncestors.filter((o) => o !== "'self'"))];
 
@@ -85,7 +97,7 @@ export function loadConfig(overrides = {}) {
     host: overrides.host ?? process.env.NOTES_HOST ?? "127.0.0.1",
     port: Number(overrides.port ?? process.env.NOTES_PORT ?? 30142),
     vaultRoot: resolve(overrides.vaultRoot ?? process.env.NOTES_VAULT ?? `${homedir()}/Notes`),
-    allowedHosts: new Set(["127.0.0.1", "localhost", "::1", ...envHosts, ...(overrides.allowedHosts ?? [])]),
+    allowedHosts: new Set(["127.0.0.1", "localhost", "::1", ...envHostnames, ...overrideHostnames]),
     frameAncestors,
     parentOrigins,
     vditorVersion: readVditorVersion(),

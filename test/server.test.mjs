@@ -622,3 +622,52 @@ test("GET /api/config exposes noteExtensions and scopes CORS to allowed parent o
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("NOTES_ALLOWED_HOSTS accepts host:port for Host, Origin, CORS, and frame-ancestors", async () => {
+  const dir = makeVault();
+  const prevAllowed = process.env.NOTES_ALLOWED_HOSTS;
+  process.env.NOTES_ALLOWED_HOSTS = "notes.example.ts.net:8443";
+  const app = createNotesServer({ port: 0, vaultRoot: dir });
+  const { port } = await app.listen();
+  const origin = "https://notes.example.ts.net:8443";
+  try {
+    const cfgRes = await new Promise((resolve, reject) => {
+      const req = http.request(
+        { host: "127.0.0.1", port, path: "/api/config", headers: { Host: "notes.example.ts.net:8443", Origin: origin } },
+        (res) => {
+          let raw = "";
+          res.on("data", (c) => { raw += c; });
+          res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: JSON.parse(raw) }));
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(cfgRes.status, 200);
+    assert.equal(cfgRes.headers["access-control-allow-origin"], origin);
+    assert.match(cfgRes.headers["content-security-policy"] || "", /https:\/\/notes\.example\.ts\.net:8443\b/);
+    assert.ok(cfgRes.body.parentOrigins.includes(origin));
+
+    const postRes = await fetch(`http://127.0.0.1:${port}/api/note/new`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: origin },
+      body: JSON.stringify({ path: "World-perspectives/PortTest.md", content: "# Port test\n" }),
+    });
+    assert.equal(postRes.status, 201);
+
+    const badHost = await new Promise((resolve, reject) => {
+      const req = http.request(
+        { host: "127.0.0.1", port, path: "/api/config", headers: { Host: "evil.example:8443" } },
+        (res) => { res.resume(); res.on("end", () => resolve(res.statusCode)); },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(badHost, 403);
+  } finally {
+    if (prevAllowed === undefined) delete process.env.NOTES_ALLOWED_HOSTS;
+    else process.env.NOTES_ALLOWED_HOSTS = prevAllowed;
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

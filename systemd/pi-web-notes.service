@@ -1,0 +1,22 @@
+[Unit]
+Description=Pi Web Notes (Vditor vault editor)
+After=network-online.target pi-web.service
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+Group=ubuntu
+Environment=HOME=/home/ubuntu
+Environment=NOTES_VAULT=/home/ubuntu/Notes
+# Set to your Tailscale MagicDNS host (include :port if Serve runs on a non-443 port):
+Environment=NOTES_ALLOWED_HOSTS=example.ts.net:8443
+WorkingDirectory=/home/ubuntu/code/pi-web-notes
+ExecStart=/home/ubuntu/code/pi-web-notes/bin/launch-notes.sh
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/home/ubuntu/Notes /tmp
+
+[Install]
+WantedBy=multi-user.target

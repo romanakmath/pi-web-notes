@@ -37,7 +37,17 @@ bin/install-launchagent.sh     # installs & starts co.roman.pi-web-notes (:30142
 bin/tailscale-serve-notes.sh   # optional later: mounts /notes -> :30142 on Tailscale Serve
 ```
 
-Environment variables (optional): `NOTES_HOST` (`127.0.0.1`), `NOTES_PORT` (`30142`), `NOTES_VAULT` (`~/Notes`), `NOTES_ALLOWED_HOSTS` (comma-separated extra hostnames, e.g. Tailscale MagicDNS).
+Environment variables (optional): `NOTES_HOST` (`127.0.0.1`), `NOTES_PORT` (`30142`), `NOTES_VAULT` (`~/Notes`), `NOTES_ALLOWED_HOSTS` (comma-separated extra hosts, e.g. `box.example.ts.net` or `box.example.ts.net:8443` when Tailscale Serve uses a non-443 port — port is kept in `frame-ancestors`/`parentOrigins` and stripped for `Host` matching).
+
+## Linux / systemd
+
+```bash
+npm ci && npm test
+# Copy systemd/pi-web-notes.service to /etc/systemd/system/pi-web-notes.service,
+# set User/HOME/NOTES_VAULT/NOTES_ALLOWED_HOSTS, then:
+sudo systemctl daemon-reload && sudo systemctl enable --now pi-web-notes
+./bin/tailscale-serve-notes.sh 8443   # omit port for default 443
+```
 
 ## Security model
 
