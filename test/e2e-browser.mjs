@@ -412,11 +412,13 @@ try {
   assert.ok(allBanner.text.includes("busy"), `unexpected send-all banner: ${allBanner.text}`);
   console.log("PASS  IR follow-up Cmd+Shift+Enter + send-all Ctrl+Shift+Enter");
 
-  // Hashtag AST highlighting (blue via --accent) in IR & WYSIWYG without altering markdown.
+  // Hashtag & date AST highlighting (--accent blue, --date-fg brown) in IR & WYSIWYG without altering markdown.
   const tagNote = [
-    "# Tag Heading #llm_prompt",
+    "# Tag Heading 08-12-2026 #llm_prompt",
     "",
-    "Body with #samplehashtag, #über_1, `code #skip_code`, #abcdef, https://example.com/#frag.",
+    "08-12-2026 #journal",
+    "",
+    "Body with #samplehashtag, #über_1, `code #skip_code 08-12-2026`, #abcdef, https://example.com/#frag, 2026-12-08, 31-02-2026.",
     "",
   ].join("\n");
   writeFileSync(join(vaultDir, "World-perspectives/Tags.md"), tagNote, "utf8");
@@ -425,35 +427,50 @@ try {
   const irTags = await ev(`(() => {
     const root = document.querySelector('.vditor-ir pre.vditor-reset');
     const spans = [...root.querySelectorAll('.vditor-ir__hashtag')];
+    const dateSpans = [...root.querySelectorAll('.vditor-ir__date')];
     const probe = document.createElement('span');
     probe.style.color = 'var(--accent)';
     root.appendChild(probe);
     const accent = getComputedStyle(probe).color;
+    probe.style.color = 'var(--date-fg)';
+    const dateFg = getComputedStyle(probe).color;
     probe.remove();
     return {
       texts: spans.map(s => s.textContent),
       colors: spans.map(s => getComputedStyle(s).color),
+      dateTexts: dateSpans.map(s => s.textContent),
+      dateColors: dateSpans.map(s => getComputedStyle(s).color),
       accent,
-      md: window.__piWebNotes.getMarkdown ? window.__piWebNotes.getMarkdown() : null,
+      dateFg,
     };
   })()`);
-  assert.deepEqual(irTags.texts, ["#llm_prompt", "#samplehashtag", "#über_1"], `unexpected IR tags: ${JSON.stringify(irTags)}`);
+  assert.deepEqual(irTags.texts, ["#llm_prompt", "#journal", "#samplehashtag", "#über_1"], `unexpected IR tags: ${JSON.stringify(irTags)}`);
   assert.ok(irTags.colors.every((c) => c === irTags.accent), `IR tags color mismatch: ${JSON.stringify(irTags)}`);
+  assert.deepEqual(irTags.dateTexts, ["08-12-2026", "08-12-2026"], `unexpected IR dates: ${JSON.stringify(irTags)}`);
+  assert.ok(irTags.dateColors.every((c) => c === irTags.dateFg), `IR dates color mismatch: ${JSON.stringify(irTags)}`);
   const isDirtyTags = await ev("document.getElementById('status-pill').textContent");
   assert.equal(isDirtyTags, "Saved", `opening Tags.md dirtied note: ${isDirtyTags}`);
-  console.log("PASS  IR hashtag AST styling", JSON.stringify(irTags.texts), irTags.accent);
+  console.log("PASS  IR hashtag & date AST styling", JSON.stringify(irTags.texts), irTags.accent, JSON.stringify(irTags.dateTexts), irTags.dateFg);
 
-  // Switch to WYSIWYG and confirm hashtags render blue there too.
+  // Switch to WYSIWYG and confirm hashtags & dates render colored there too.
   await ev("document.querySelector('.mode-group button[data-mode=\"wysiwyg\"]').click()");
   await sleep(900);
   const wyTags = await ev(`(() => {
     const root = document.querySelector('.vditor-wysiwyg pre.vditor-reset');
     const spans = [...root.querySelectorAll('.vditor-wysiwyg__hashtag')];
-    return { texts: spans.map(s => s.textContent), colors: spans.map(s => getComputedStyle(s).color) };
+    const dateSpans = [...root.querySelectorAll('.vditor-wysiwyg__date')];
+    return {
+      texts: spans.map(s => s.textContent),
+      colors: spans.map(s => getComputedStyle(s).color),
+      dateTexts: dateSpans.map(s => s.textContent),
+      dateColors: dateSpans.map(s => getComputedStyle(s).color),
+    };
   })()`);
-  assert.deepEqual(wyTags.texts, ["#llm_prompt", "#samplehashtag", "#über_1"], `unexpected WYSIWYG tags: ${JSON.stringify(wyTags)}`);
+  assert.deepEqual(wyTags.texts, ["#llm_prompt", "#journal", "#samplehashtag", "#über_1"], `unexpected WYSIWYG tags: ${JSON.stringify(wyTags)}`);
   assert.ok(wyTags.colors.every((c) => c === irTags.accent), `WYSIWYG tags color mismatch: ${JSON.stringify(wyTags)}`);
-  console.log("PASS  WYSIWYG hashtag AST styling", JSON.stringify(wyTags.texts));
+  assert.deepEqual(wyTags.dateTexts, ["08-12-2026", "08-12-2026"], `unexpected WYSIWYG dates: ${JSON.stringify(wyTags)}`);
+  assert.ok(wyTags.dateColors.every((c) => c === irTags.dateFg), `WYSIWYG dates color mismatch: ${JSON.stringify(wyTags)}`);
+  console.log("PASS  WYSIWYG hashtag & date AST styling", JSON.stringify(wyTags.texts), JSON.stringify(wyTags.dateTexts));
 
   // Switch back to IR, confirm round-trip markdown on disk stayed untouched.
   await ev("document.querySelector('.mode-group button[data-mode=\"ir\"]').click()");

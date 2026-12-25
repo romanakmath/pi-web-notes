@@ -222,8 +222,12 @@ function buildVditor(mode) {
     }
     $("editor").innerHTML = "";
 
+    const lutePath = state.config?.luteVersion
+      ? new URL(`lute/lute.min.js?v=${encodeURIComponent(state.config.luteVersion)}`, document.baseURI).href
+      : undefined;
     const v = new window.Vditor("editor", {
       cdn,
+      ...(lutePath ? { _lutePath: lutePath } : {}),
       mode,
       lang: "en_US",
       height: "100%",
@@ -293,6 +297,7 @@ function buildVditor(mode) {
       },
       after() {
         v.vditor?.lute?.SetHashtag?.(true);
+        v.vditor?.lute?.SetDate?.(true);
         state.vditor = v;
         state.vditorReady = true;
         installImageObserver();

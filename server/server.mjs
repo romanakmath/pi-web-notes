@@ -264,6 +264,7 @@ export function createNotesServer(overrides = {}) {
           {
             vaultRoot: vault.rootReal,
             vditorVersion: config.vditorVersion,
+            luteVersion: config.luteVersion,
             excluded: [...ALWAYS_EXCLUDED_NAMES],
             toggleHidden: ["Trash", "@Trash", ".miaoyan-conflicts"],
             inquiry: {
@@ -507,6 +508,16 @@ export function createNotesServer(overrides = {}) {
           clearInterval(ping);
           sseClients.delete(res);
         });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/lute/lute.min.js" && existsSync(CUSTOM_LUTE_FILE)) {
+        res.writeHead(200, {
+          "Content-Type": MIME[".js"],
+          "Cache-Control": "no-cache",
+          ...sec,
+        });
+        res.end(readFileSync(CUSTOM_LUTE_FILE));
         return;
       }
 

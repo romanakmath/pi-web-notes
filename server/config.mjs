@@ -1,6 +1,7 @@
 import { resolve, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -58,6 +59,14 @@ export function readVditorVersion() {
   }
 }
 
+export function readCustomLuteVersion() {
+  try {
+    return createHash("sha256").update(readFileSync(CUSTOM_LUTE_FILE)).digest("hex").slice(0, 12);
+  } catch {
+    return null;
+  }
+}
+
 export function loadConfig(overrides = {}) {
   const envHosts = (process.env.NOTES_ALLOWED_HOSTS || "")
     .split(",")
@@ -76,6 +85,7 @@ export function loadConfig(overrides = {}) {
       ...envHosts.map((h) => `https://${h}`),
     ],
     vditorVersion: readVditorVersion(),
+    luteVersion: readCustomLuteVersion(),
     watchVault: overrides.watchVault ?? true,
     piWebUrl: String(overrides.piWebUrl ?? process.env.PI_WEB_URL ?? "http://127.0.0.1:30141").replace(/\/+$/, ""),
     piWebEnvFile: overrides.piWebEnvFile ?? process.env.PI_WEB_ENV_FILE ?? join(homedir(), ".pi/agent/pi-web.env"),
