@@ -5,7 +5,7 @@
 const VER = new URL(self.location.href).searchParams.get("v") || "0";
 const VDITOR_CACHE = `pwn-vditor-${VER}`;
 const SHELL_CACHE = `pwn-shell-${VER}`;
-const SHELL_FILES = ["./", "./index.html", "./styles.css", "./app.js", "./api.js", "./offline.js"];
+const SHELL_FILES = ["./", "./index.html", "./styles.css", "./app.js", "./api.js", "./inquiry.js", "./offline.js"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -32,7 +32,7 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.includes("/api/")) return;
 
-  if (url.pathname.includes("/vditor/dist/")) {
+  if (url.pathname.includes("/vditor/dist/") && !url.pathname.endsWith("/js/lute/lute.min.js")) {
     event.respondWith(
       caches.open(VDITOR_CACHE).then(async (cache) => {
         const hit = await cache.match(request, { ignoreSearch: true });

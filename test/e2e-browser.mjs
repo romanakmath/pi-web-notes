@@ -10,6 +10,7 @@
  *   - mobile viewport (390x844): no horizontal overflow, outline hidden by default
  */
 import assert from "node:assert/strict";
+import http from "node:http";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,7 +37,74 @@ writeFileSync(join(vaultDir, "World-perspectives/i/dot.png"), PNG_1X1);
 writeFileSync(join(vaultDir, "Trash/Old.md"), "# Old\n", "utf8");
 writeFileSync(join(vaultDir, "pi-web-conversations/Secret.md"), "# Dup\n", "utf8");
 
-const app = createNotesServer({ port: 0, vaultRoot: vaultDir });
+const inquiryNote = [
+  "# Top",
+  "",
+  "## First question #glm5_4 #llm_prompt",
+  "Explain gravity briefly.",
+  "",
+  "## Second question #helium #high #llm_prompt",
+  "Check helium effort handling.",
+  "",
+  "## Third keep",
+  "Stay untouched.",
+  "",
+].join("\n");
+writeFileSync(join(vaultDir, "World-perspectives/Inquiry.md"), inquiryNote, "utf8");
+
+const followUpId = "aaaa1111-2222-3333-4444-555566667777";
+const busyFollowUpId = "bbbb1111-2222-3333-4444-555566667777";
+const piWebCalls = [];
+let piWebSeq = 0;
+const mockPiWeb = http.createServer((req, res) => {
+  let raw = "";
+  req.on("data", (c) => { raw += c; });
+  req.on("end", () => {
+    const body = raw ? JSON.parse(raw) : null;
+    piWebCalls.push({ method: req.method, url: req.url, body });
+    res.setHeader("Content-Type", "application/json");
+    if (req.method === "GET" && req.url === "/api/sessions") {
+      res.end(JSON.stringify({
+        sessions: [
+          { id: followUpId, cwd: "/tmp/follow", name: "Existing Thread" },
+          { id: busyFollowUpId, cwd: "/tmp/busy", name: "Busy Thread" },
+        ],
+        runningSessionIds: [busyFollowUpId],
+      }));
+      return;
+    }
+    if (req.method === "GET" && req.url.startsWith("/api/agent/")) {
+      const sid = req.url.slice("/api/agent/".length);
+      res.end(JSON.stringify({
+        running: sid === busyFollowUpId,
+        state: { isStreaming: sid === busyFollowUpId, isPromptRunning: false },
+      }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/api/agent/new") {
+      res.end(JSON.stringify({ success: true, sessionId: `e2e-sess-${++piWebSeq}` }));
+      return;
+    }
+    if (req.method === "PATCH" && req.url.startsWith("/api/sessions/")) {
+      res.end(JSON.stringify({ success: true }));
+      return;
+    }
+    if (req.method === "POST" && req.url.startsWith("/api/agent/")) {
+      res.end(JSON.stringify({ success: true, data: { disposition: "started" } }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: "not found" }));
+  });
+});
+await new Promise((r) => mockPiWeb.listen(0, "127.0.0.1", r));
+const mockPiWebPort = mockPiWeb.address().port;
+
+const app = createNotesServer({
+  port: 0,
+  vaultRoot: vaultDir,
+  piWebUrl: `http://127.0.0.1:${mockPiWebPort}`,
+});
 const { port } = await app.listen();
 const baseUrl = `http://127.0.0.1:${port}`;
 
@@ -52,6 +120,7 @@ const cleanup = async () => {
   spawnSync("pkill", ["-f", `--user-data-dir=${profile}`]);
   try { rmSync(profile, { recursive: true, force: true }); } catch {}
   await app.close();
+  await new Promise((r) => mockPiWeb.close(r));
   try { rmSync(vaultDir, { recursive: true, force: true }); } catch {}
 };
 
@@ -95,14 +164,14 @@ try {
   await cdp("Runtime.enable");
   await cdp("Page.navigate", { url: `${baseUrl}/` });
   for (let i = 0; i < 40; i++) {
-    const ready = await ev("Boolean(window.__piWebNotes && document.querySelectorAll('#note-list li').length === 1)");
+    const ready = await ev("Boolean(window.__piWebNotes && document.querySelectorAll('#note-list li').length === 2)");
     if (ready) break;
     await sleep(150);
   }
 
-  // Default filter shows only World-perspectives/Sample.md (Trash & pi-web-conversations hidden).
+  // Default filter shows only World-perspectives notes (Trash & pi-web-conversations hidden).
   const initialCount = await ev("document.querySelectorAll('#note-list li').length");
-  assert.equal(initialCount, 1, "expected 1 note in default World-perspectives list");
+  assert.equal(initialCount, 2, "expected 2 notes in default World-perspectives list");
 
   // Toggle Trash/Conflicts + All shows Trash/Old.md, still never pi-web-conversations/Secret.md.
   await ev("document.getElementById('filter-all').click(); document.getElementById('hidden-toggle').click();");
@@ -154,6 +223,242 @@ try {
   assert.equal(banner.hidden, false, `conflict banner must appear on external edit while dirty: ${JSON.stringify(banner)}`);
   assert.ok(readFileSync(join(vaultDir, "World-perspectives/Sample.md"), "utf8").includes("EXTERNAL_CHANGE"), "must not clobber external edit");
   console.log("PASS  conflict detection without clobbering");
+
+  // Inquiry dispatch E2E across IR (+ Undo), SV, and WYSIWYG modes using real Cmd+Shift+Enter.
+  const pressCmdShiftEnter = async () => {
+    await cdp("Input.dispatchKeyEvent", {
+      type: "keyDown",
+      modifiers: 12, // Meta(4) + Shift(8)
+      key: "Enter",
+      code: "Enter",
+      windowsVirtualKeyCode: 13,
+      nativeVirtualKeyCode: 36,
+    });
+    await cdp("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      modifiers: 12,
+      key: "Enter",
+      code: "Enter",
+      windowsVirtualKeyCode: 13,
+      nativeVirtualKeyCode: 36,
+    });
+  };
+
+  // Switch to Inquiry.md in IR mode (forceReload clears conflict state from Sample.md test).
+  await ev("window.__piWebNotes.openNote('World-perspectives/Inquiry.md', { forceReload: true })");
+  await sleep(600);
+  // Place caret inside the body paragraph under "## First question #glm5_4 #llm_prompt" and type dirty text.
+  await ev(`(() => {
+    const root = document.querySelector('.vditor-ir pre.vditor-reset');
+    const p = [...root.querySelectorAll('p')].find(el => el.textContent.includes('Explain gravity'));
+    if (!p) throw new Error('missing IR paragraph');
+    root.focus();
+    const r = document.createRange();
+    r.selectNodeContents(p);
+    r.collapse(false);
+    const s = window.getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+  })()`);
+  await cdp("Input.insertText", { text: " Include examples." });
+  await sleep(150);
+  const irCursor = await ev("window.__piWebNotes.getCursorHeading()");
+  assert.equal(irCursor?.headingIndex, 1, `expected IR headingIndex=1, got ${JSON.stringify(irCursor)}`);
+  await pressCmdShiftEnter();
+  await sleep(900);
+  const afterIr = readFileSync(join(vaultDir, "World-perspectives/Inquiry.md"), "utf8");
+  assert.ok(!afterIr.includes("First question"), `IR send did not remove section: ${afterIr}`);
+  assert.ok(afterIr.includes("Second question"), `IR send touched wrong section: ${afterIr}`);
+  assert.equal(piWebCalls[0]?.body?.provider, "zai");
+  assert.equal(piWebCalls[0]?.body?.modelId, "glm-5.4");
+  assert.equal(piWebCalls[0]?.body?.thinkingLevel, "max");
+  assert.ok(piWebCalls[2]?.body?.message.includes("Include examples."), `dirty edit not flushed before send: ${JSON.stringify(piWebCalls[2])}`);
+  const irBannerHidden = await ev("document.getElementById('banner').hidden");
+  assert.equal(irBannerHidden, true, "no conflict banner after SSE following IR inquiry send");
+  const irToast = await ev("document.getElementById('toast').textContent");
+  assert.ok(irToast.includes("glm-5.4"), `unexpected IR toast: ${irToast}`);
+  // Click Undo to restore the removed section cleanly.
+  await ev("[...document.querySelectorAll('#toast .toast-action')].find(el => el.textContent === 'Undo')?.click()");
+  await sleep(400);
+  const afterUndo = readFileSync(join(vaultDir, "World-perspectives/Inquiry.md"), "utf8");
+  assert.ok(afterUndo.includes("First question"), `Undo did not restore section: ${afterUndo}`);
+  console.log("PASS  IR Cmd+Shift+Enter send + dirty flush + Undo");
+
+  // SV mode: send Second question (#helium #high #llm_prompt).
+  await ev("document.querySelector('.mode-btn[data-mode=\"sv\"]').click()");
+  await sleep(600);
+  await ev(`(() => {
+    const sv = document.querySelector('textarea.vditor-sv');
+    if (!sv) throw new Error('missing textarea.vditor-sv');
+    const idx = sv.value.indexOf('Check helium');
+    if (idx < 0) throw new Error('missing Check helium text in SV');
+    sv.focus();
+    sv.setSelectionRange(idx + 4, idx + 4);
+  })()`);
+  const svCursor = await ev("window.__piWebNotes.getCursorHeading()");
+  assert.equal(svCursor?.headingIndex, 2, `expected SV headingIndex=2, got ${JSON.stringify(svCursor)}`);
+  piWebCalls.length = 0;
+  await pressCmdShiftEnter();
+  await sleep(900);
+  const afterSv = readFileSync(join(vaultDir, "World-perspectives/Inquiry.md"), "utf8");
+  assert.ok(!afterSv.includes("Second question"), `SV send did not remove section: ${afterSv}`);
+  assert.ok(afterSv.includes("First question"), `SV send touched First question: ${afterSv}`);
+  assert.equal(piWebCalls[0]?.body?.modelId, "gemini-helium");
+  assert.equal(piWebCalls[0]?.body?.thinkingLevel, "xhigh");
+  console.log("PASS  SV Cmd+Shift+Enter send + helium allowedThinking");
+
+  // WYSIWYG mode: send First question.
+  await ev("document.querySelector('.mode-btn[data-mode=\"wysiwyg\"]').click()");
+  await sleep(500);
+  await ev(`(() => {
+    const root = document.querySelector('.vditor-wysiwyg pre.vditor-reset');
+    const p = [...root.querySelectorAll('p')].find(el => el.textContent.includes('Explain gravity'));
+    if (!p) throw new Error('missing WYSIWYG paragraph');
+    root.focus();
+    const r = document.createRange();
+    r.selectNodeContents(p);
+    r.collapse(false);
+    const s = window.getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+  })()`);
+  const wCursor = await ev("window.__piWebNotes.getCursorHeading()");
+  assert.equal(wCursor?.headingIndex, 1, `expected WYSIWYG headingIndex=1, got ${JSON.stringify(wCursor)}`);
+  piWebCalls.length = 0;
+  await pressCmdShiftEnter();
+  await sleep(900);
+  const afterW = readFileSync(join(vaultDir, "World-perspectives/Inquiry.md"), "utf8");
+  assert.ok(!afterW.includes("First question"), `WYSIWYG send did not remove section: ${afterW}`);
+  assert.ok(afterW.includes("Third keep"), `WYSIWYG send touched Third keep: ${afterW}`);
+  assert.equal(piWebCalls[0]?.body?.modelId, "glm-5.4");
+  console.log("PASS  WYSIWYG Cmd+Shift+Enter send");
+
+  // Switch back to IR mode so mobile check matches original flow.
+  await ev("document.querySelector('.mode-btn[data-mode=\"ir\"]').click()");
+  await sleep(300);
+
+  // Follow-up #<session_id> via Cmd+Shift+Enter + send-all via Ctrl+Shift+Enter.
+  const batchNote = [
+    "# Batch",
+    "",
+    `## Follow idle #${followUpId.slice(0, 8)} #llm_prompt`,
+    "Continue existing thread.",
+    "",
+    "## New flash #glm5_3flash #llm_prompt",
+    "Ask flash model.",
+    "",
+    `## Skip busy #${busyFollowUpId.slice(0, 8)} #llm_prompt`,
+    "Busy thread stays.",
+    "",
+    "## Keep",
+    "Untouched.",
+    "",
+  ].join("\n");
+  writeFileSync(join(vaultDir, "World-perspectives/Batch.md"), batchNote, "utf8");
+  await ev("window.__piWebNotes.openNote('World-perspectives/Batch.md', { forceReload: true })");
+  await sleep(600);
+  await ev(`(() => {
+    const root = document.querySelector('.vditor-ir pre.vditor-reset');
+    const p = [...root.querySelectorAll('p')].find(el => el.textContent.includes('Continue existing'));
+    if (!p) throw new Error('missing follow-up paragraph');
+    root.focus();
+    const r = document.createRange();
+    r.selectNodeContents(p);
+    r.collapse(false);
+    const s = window.getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+  })()`);
+  piWebCalls.length = 0;
+  await pressCmdShiftEnter();
+  await sleep(900);
+  const afterFollow = readFileSync(join(vaultDir, "World-perspectives/Batch.md"), "utf8");
+  assert.ok(!afterFollow.includes("Follow idle"), `follow-up not removed: ${afterFollow}`);
+  assert.ok(afterFollow.includes("New flash"), `Cmd+Shift+Enter touched another section: ${afterFollow}`);
+  const followToast = await ev("document.getElementById('toast').textContent");
+  assert.ok(followToast.includes("Sent follow-up to #aaaa1111"), `unexpected follow-up toast: ${followToast}`);
+
+  // Restore batchNote and press Ctrl+Shift+Enter to send-all.
+  await ev("[...document.querySelectorAll('#toast .toast-action')].find(el => el.textContent === 'Undo')?.click()");
+  await sleep(500);
+  await ev("document.querySelector('.vditor-ir pre.vditor-reset').focus()");
+  piWebCalls.length = 0;
+  await cdp("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    modifiers: 10, // Ctrl(2) + Shift(8)
+    key: "Enter",
+    code: "Enter",
+    windowsVirtualKeyCode: 13,
+    nativeVirtualKeyCode: 36,
+  });
+  await cdp("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    modifiers: 10,
+    key: "Enter",
+    code: "Enter",
+    windowsVirtualKeyCode: 13,
+    nativeVirtualKeyCode: 36,
+  });
+  await sleep(1000);
+  const afterAll = readFileSync(join(vaultDir, "World-perspectives/Batch.md"), "utf8");
+  assert.ok(!afterAll.includes("Follow idle"), `send-all missed Follow idle: ${afterAll}`);
+  assert.ok(!afterAll.includes("New flash"), `send-all missed New flash: ${afterAll}`);
+  assert.ok(afterAll.includes("Skip busy"), `send-all removed busy section: ${afterAll}`);
+  assert.ok(afterAll.includes("## Keep"), `send-all removed Keep: ${afterAll}`);
+  const allToast = await ev("document.getElementById('toast').textContent");
+  assert.ok(allToast.includes("Sent 2 inquiries · 1 skipped"), `unexpected send-all toast: ${allToast}`);
+  const allBanner = await ev("({ hidden: document.getElementById('banner').hidden, text: document.getElementById('banner-text').textContent })");
+  assert.equal(allBanner.hidden, false, "expected banner explaining skipped busy section");
+  assert.ok(allBanner.text.includes("busy"), `unexpected send-all banner: ${allBanner.text}`);
+  console.log("PASS  IR follow-up Cmd+Shift+Enter + send-all Ctrl+Shift+Enter");
+
+  // Hashtag AST highlighting (blue via --accent) in IR & WYSIWYG without altering markdown.
+  const tagNote = [
+    "# Tag Heading #llm_prompt",
+    "",
+    "Body with #samplehashtag, #über_1, `code #skip_code`, #abcdef, https://example.com/#frag.",
+    "",
+  ].join("\n");
+  writeFileSync(join(vaultDir, "World-perspectives/Tags.md"), tagNote, "utf8");
+  await ev("window.__piWebNotes.openNote('World-perspectives/Tags.md', { forceReload: true })");
+  await sleep(600);
+  const irTags = await ev(`(() => {
+    const root = document.querySelector('.vditor-ir pre.vditor-reset');
+    const spans = [...root.querySelectorAll('.vditor-ir__hashtag')];
+    const probe = document.createElement('span');
+    probe.style.color = 'var(--accent)';
+    root.appendChild(probe);
+    const accent = getComputedStyle(probe).color;
+    probe.remove();
+    return {
+      texts: spans.map(s => s.textContent),
+      colors: spans.map(s => getComputedStyle(s).color),
+      accent,
+      md: window.__piWebNotes.getMarkdown ? window.__piWebNotes.getMarkdown() : null,
+    };
+  })()`);
+  assert.deepEqual(irTags.texts, ["#llm_prompt", "#samplehashtag", "#über_1"], `unexpected IR tags: ${JSON.stringify(irTags)}`);
+  assert.ok(irTags.colors.every((c) => c === irTags.accent), `IR tags color mismatch: ${JSON.stringify(irTags)}`);
+  const isDirtyTags = await ev("document.getElementById('status-pill').textContent");
+  assert.equal(isDirtyTags, "Saved", `opening Tags.md dirtied note: ${isDirtyTags}`);
+  console.log("PASS  IR hashtag AST styling", JSON.stringify(irTags.texts), irTags.accent);
+
+  // Switch to WYSIWYG and confirm hashtags render blue there too.
+  await ev("document.querySelector('.mode-group button[data-mode=\"wysiwyg\"]').click()");
+  await sleep(900);
+  const wyTags = await ev(`(() => {
+    const root = document.querySelector('.vditor-wysiwyg pre.vditor-reset');
+    const spans = [...root.querySelectorAll('.vditor-wysiwyg__hashtag')];
+    return { texts: spans.map(s => s.textContent), colors: spans.map(s => getComputedStyle(s).color) };
+  })()`);
+  assert.deepEqual(wyTags.texts, ["#llm_prompt", "#samplehashtag", "#über_1"], `unexpected WYSIWYG tags: ${JSON.stringify(wyTags)}`);
+  assert.ok(wyTags.colors.every((c) => c === irTags.accent), `WYSIWYG tags color mismatch: ${JSON.stringify(wyTags)}`);
+  console.log("PASS  WYSIWYG hashtag AST styling", JSON.stringify(wyTags.texts));
+
+  // Switch back to IR, confirm round-trip markdown on disk stayed untouched.
+  await ev("document.querySelector('.mode-group button[data-mode=\"ir\"]').click()");
+  await sleep(800);
+  assert.equal(readFileSync(join(vaultDir, "World-perspectives/Tags.md"), "utf8"), tagNote, "Tags.md mutated on open/mode switch");
 
   // Mobile viewport sanity check (390x844).
   await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });

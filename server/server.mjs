@@ -1,14 +1,17 @@
 import http from "node:http";
 import { readFileSync, existsSync, statSync, watch } from "node:fs";
-import { join, resolve, extname, relative } from "node:path";
+import { join, resolve, dirname, extname, relative } from "node:path";
 import {
   PUBLIC_DIR,
   VDITOR_DIST,
+  CUSTOM_LUTE_FILE,
   VDITOR_ALLOW_PREFIXES,
   ALWAYS_EXCLUDED_NAMES,
   loadConfig,
 } from "./config.mjs";
 import { createVault, VaultError } from "./vault.mjs";
+import { createPiWebClient, PiWebError } from "./piweb.mjs";
+import { DEFAULT_MODEL_SPECS, parseInquiryAt, scanInquiries, removeSectionLines, removeSectionsLines } from "../public/inquiry.js";
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -82,6 +85,12 @@ function isAllowedVditorPath(rel) {
 export function createNotesServer(overrides = {}) {
   const config = loadConfig(overrides);
   const vault = createVault(config.vaultRoot);
+  const piweb = createPiWebClient({
+    baseUrl: config.piWebUrl,
+    envFile: config.piWebEnvFile,
+    password: config.piWebPassword,
+    timeoutMs: config.piWebTimeoutMs,
+  });
   const sseClients = new Set();
   let watcher = null;
   let debounceTimer = null;
@@ -152,6 +161,94 @@ export function createNotesServer(overrides = {}) {
     }
   }
 
+  function requireJsonPost(req) {
+    checkOrigin(req);
+    if (!String(req.headers["content-type"] || "").includes("application/json")) {
+      throw new VaultError(415, "Content-Type must be application/json");
+    }
+  }
+
+  async function dispatchTask(task, note, { claimedSessionIds = new Set(), getSessionSnapshot }) {
+    const cwd = dirname(note.absPath);
+    if (task.targetSessionId) {
+      const snapshot = await getSessionSnapshot();
+      const { sessionId, session, runningIds } = await piweb.resolveSessionRef(task.targetSessionId, snapshot);
+      if (claimedSessionIds.has(sessionId)) {
+        throw new PiWebError(409, `multiple follow-ups target the same session (#${sessionId.slice(0, 13)})`);
+      }
+      if (await piweb.isBusy(sessionId, runningIds)) {
+        throw new PiWebError(409, `target session is busy (pi-web: #${sessionId.slice(0, 13)})`);
+      }
+      if (task.provider && task.model) {
+        await piweb.setModel(sessionId, task.provider, task.model);
+        if (task.thinking) await piweb.setThinkingLevel(sessionId, task.thinking);
+      }
+      const disposition = await piweb.prompt(sessionId, task.promptText);
+      claimedSessionIds.add(sessionId);
+      return {
+        sessionId,
+        sessionName: session?.name || task.sessionName,
+        isFollowup: true,
+        targetSessionId: task.targetSessionId,
+        provider: task.provider,
+        model: task.model,
+        thinking: task.thinking,
+        defaultThinking: task.defaultThinking,
+        ignoredEffort: task.ignoredEffort,
+        disposition,
+        cwd: session?.cwd || cwd,
+        removedHeading: task.rawHeading,
+      };
+    }
+
+    const sessionId = await piweb.createSession({
+      cwd,
+      provider: task.provider,
+      modelId: task.model,
+      thinkingLevel: task.thinking,
+    });
+    if (task.sessionName) {
+      try {
+        await piweb.setSessionName(sessionId, task.sessionName);
+      } catch (err) {
+        console.warn(`[pi-web-notes] could not name session ${sessionId}:`, err.message);
+      }
+    }
+    const disposition = await piweb.prompt(sessionId, task.promptText);
+    return {
+      sessionId,
+      sessionName: task.sessionName,
+      isFollowup: false,
+      targetSessionId: null,
+      provider: task.provider,
+      model: task.model,
+      thinking: task.thinking,
+      defaultThinking: task.defaultThinking,
+      ignoredEffort: task.ignoredEffort,
+      disposition,
+      cwd,
+      removedHeading: task.rawHeading,
+    };
+  }
+
+  function loadVerifiedNoteForInquiry(body) {
+    if (typeof body.baseSha256 !== "string" || !/^[0-9a-f]{64}$/.test(body.baseSha256)) {
+      throw new VaultError(400, "baseSha256 must be a 64-char hex string");
+    }
+    const note = vault.readNote(body.path);
+    if (!note.editable) {
+      throw new VaultError(400, `note is read-only (${note.reason || "unsupported encoding"})`);
+    }
+    if (note.sha256 !== body.baseSha256) {
+      throw new VaultError(409, "conflict: note changed on disk", {
+        serverSha256: note.sha256,
+        serverContent: note.content,
+        serverMtimeMs: note.mtimeMs,
+      });
+    }
+    return note;
+  }
+
   const server = http.createServer(async (req, res) => {
     try {
       checkHost(req);
@@ -169,6 +266,17 @@ export function createNotesServer(overrides = {}) {
             vditorVersion: config.vditorVersion,
             excluded: [...ALWAYS_EXCLUDED_NAMES],
             toggleHidden: ["Trash", "@Trash", ".miaoyan-conflicts"],
+            inquiry: {
+              triggerTag: config.inquiryTriggerTag,
+              piWebUrl: config.piWebUrl,
+              models: DEFAULT_MODEL_SPECS.map((m) => ({
+                tag: m.tag,
+                provider: m.provider,
+                model: m.model,
+                thinking: m.thinking,
+                allowedThinking: m.allowedThinking,
+              })),
+            },
           },
           sec,
         );
@@ -241,6 +349,135 @@ export function createNotesServer(overrides = {}) {
         return sendJson(res, 200, vault.threeWayMerge(body.baseContent, body.localContent, body.serverContent), sec);
       }
 
+      if (method === "POST" && pathname === "/api/inquiry/send") {
+        requireJsonPost(req);
+        const body = await readJsonBody(req);
+        const note = loadVerifiedNoteForInquiry(body);
+        const parsed = parseInquiryAt(note.content, {
+          headingIndex: body.headingIndex,
+          expectedHeading: body.expectedHeading,
+          triggerTag: config.inquiryTriggerTag,
+        });
+        if (!parsed.ok) {
+          throw new VaultError(parsed.status, parsed.error);
+        }
+        const { task } = parsed;
+        let sessionSnapshot = null;
+        const getSessionSnapshot = async () => {
+          if (!sessionSnapshot) sessionSnapshot = await piweb.listSessions();
+          return sessionSnapshot;
+        };
+        const dispatched = await dispatchTask(task, note, { getSessionSnapshot });
+
+        const updatedContent = removeSectionLines(note.content, task.startLine, task.endLine);
+        let noteUpdated = false;
+        let noteError = null;
+        let saved = null;
+        try {
+          saved = await vault.writeNote(note.path, updatedContent, note.sha256);
+          noteUpdated = true;
+        } catch (err) {
+          noteError = err instanceof VaultError ? err.message : "failed to update note after sending";
+          console.warn(`[pi-web-notes] inquiry sent (${dispatched.sessionId}) but note update failed:`, err.message);
+        }
+
+        return sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            ...dispatched,
+            noteUpdated,
+            noteError,
+            ...(noteUpdated
+              ? {
+                  updatedContent,
+                  sha256: saved.sha256,
+                  mtimeMs: saved.mtimeMs,
+                }
+              : {}),
+          },
+          sec,
+        );
+      }
+
+      if (method === "POST" && pathname === "/api/inquiry/send-all") {
+        requireJsonPost(req);
+        const body = await readJsonBody(req);
+        const note = loadVerifiedNoteForInquiry(body);
+        const scan = scanInquiries(note.content, { triggerTag: config.inquiryTriggerTag });
+        if (scan.tasks.length === 0) {
+          return sendJson(
+            res,
+            200,
+            { ok: true, mode: "all", sent: [], failed: [], issues: scan.issues, noteUpdated: false, noteError: null },
+            sec,
+          );
+        }
+
+        let sessionSnapshot = null;
+        const getSessionSnapshot = async () => {
+          if (!sessionSnapshot) sessionSnapshot = await piweb.listSessions();
+          return sessionSnapshot;
+        };
+        const claimedSessionIds = new Set();
+        const sent = [];
+        const failed = [];
+        const acceptedSpans = [];
+
+        for (const task of scan.tasks) {
+          try {
+            const dispatched = await dispatchTask(task, note, { claimedSessionIds, getSessionSnapshot });
+            sent.push(dispatched);
+            acceptedSpans.push({ startLine: task.startLine, endLine: task.endLine });
+          } catch (err) {
+            failed.push({
+              headingIndex: task.headingIndex,
+              lineNumber: task.startLine + 1,
+              rawHeading: task.rawHeading,
+              error: err instanceof PiWebError || err instanceof VaultError ? err.message : String(err?.message || err),
+            });
+          }
+        }
+
+        let noteUpdated = false;
+        let noteError = null;
+        let updatedContent = note.content;
+        let saved = null;
+        if (acceptedSpans.length > 0) {
+          updatedContent = removeSectionsLines(note.content, acceptedSpans);
+          try {
+            saved = await vault.writeNote(note.path, updatedContent, note.sha256);
+            noteUpdated = true;
+          } catch (err) {
+            noteError = err instanceof VaultError ? err.message : "failed to update note after sending";
+            console.warn("[pi-web-notes] send-all dispatched but note update failed:", err.message);
+          }
+        }
+
+        return sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            mode: "all",
+            sent,
+            failed,
+            issues: scan.issues,
+            noteUpdated,
+            noteError,
+            ...(noteUpdated
+              ? {
+                  updatedContent,
+                  sha256: saved.sha256,
+                  mtimeMs: saved.mtimeMs,
+                }
+              : {}),
+          },
+          sec,
+        );
+      }
+
       if (method === "GET" && pathname === "/api/asset") {
         const note = url.searchParams.get("note") || "";
         const ref = url.searchParams.get("ref") || "";
@@ -277,6 +514,15 @@ export function createNotesServer(overrides = {}) {
         const rel = pathname.slice("/vditor/dist/".length);
         if (rel.includes("\0") || rel.includes("..") || !isAllowedVditorPath(rel)) {
           return sendJson(res, 404, { error: "asset not found" }, sec);
+        }
+        if (rel === "js/lute/lute.min.js" && existsSync(CUSTOM_LUTE_FILE)) {
+          res.writeHead(200, {
+            "Content-Type": MIME[".js"],
+            "Cache-Control": "no-cache",
+            ...sec,
+          });
+          res.end(readFileSync(CUSTOM_LUTE_FILE));
+          return;
         }
         const full = resolve(VDITOR_DIST, rel);
         if (!relative(VDITOR_DIST, full).startsWith("..") && existsSync(full) && statSync(full).isFile()) {
@@ -319,8 +565,8 @@ export function createNotesServer(overrides = {}) {
 
       return sendJson(res, 404, { error: "not found" }, sec);
     } catch (err) {
-      if (err instanceof VaultError) {
-        return sendJson(res, err.status, { error: err.message, ...err.extra });
+      if (err instanceof VaultError || err instanceof PiWebError) {
+        return sendJson(res, err.status, { error: err.message, ...err.extra }, securityHeaders());
       }
       console.error("[pi-web-notes] unhandled:", err);
       return sendJson(res, 500, { error: "internal error" });

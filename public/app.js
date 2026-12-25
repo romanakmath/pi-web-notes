@@ -1,5 +1,14 @@
 import * as api from "./api.js";
 import { createOfflineLayer } from "./offline.js";
+import {
+  DEFAULT_TRIGGER_TAG,
+  DEFAULT_MODEL_SPECS,
+  findHeadings,
+  findHeadingIndexAtLine,
+  normalizeHeadingForCompare,
+  parseInquiryAt,
+  scanInquiries,
+} from "./inquiry.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -47,6 +56,8 @@ const state = {
   activeNote: null, // { path, absPath, displayPath, title, sha256, baseContent, eol, editable }
   dirty: false,
   saving: false,
+  savePromise: null,
+  sendingInquiry: false,
   loadingNote: false,
   mode: localStorage.getItem("pwn:mode") || "ir",
   outlineOpen: false,
@@ -95,11 +106,37 @@ function applyTheme() {
   }
 }
 
-function showToast(msg) {
-  els.toast.textContent = msg;
+function showToast(msg, { actions = [], duration = 2400 } = {}) {
+  els.toast.replaceChildren();
+  const span = document.createElement("span");
+  span.className = "toast-msg";
+  span.textContent = msg;
+  els.toast.appendChild(span);
+  for (const a of actions) {
+    if (a.href) {
+      const link = document.createElement("a");
+      link.className = "toast-action";
+      link.href = a.href;
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.textContent = a.label;
+      els.toast.appendChild(link);
+    } else {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "toast-action";
+      btn.textContent = a.label;
+      btn.addEventListener("click", () => {
+        els.toast.hidden = true;
+        clearTimeout(state.toastTimer);
+        a.onClick?.();
+      });
+      els.toast.appendChild(btn);
+    }
+  }
   els.toast.hidden = false;
   clearTimeout(state.toastTimer);
-  state.toastTimer = setTimeout(() => { els.toast.hidden = true; }, 2400);
+  state.toastTimer = setTimeout(() => { els.toast.hidden = true; }, duration);
 }
 
 function setStatus(label, kind = "idle") {
@@ -223,10 +260,29 @@ function buildVditor(mode) {
             key: "#",
             hint(val) {
               const q = val.trim().toLowerCase();
-              return state.tags
+              const triggerTag = state.config?.inquiry?.triggerTag || DEFAULT_TRIGGER_TAG;
+              const modelSpecs = state.config?.inquiry?.models || DEFAULT_MODEL_SPECS;
+              const seen = new Set();
+              const merged = [];
+              for (const t of [triggerTag, ...modelSpecs.map((m) => m.tag)]) {
+                const k = t.toLowerCase();
+                if (seen.has(k)) continue;
+                seen.add(k);
+                merged.push({ tag: t, hint: t === triggerTag ? "send" : "model" });
+              }
+              for (const item of state.tags) {
+                const k = item.tag.toLowerCase();
+                if (seen.has(k)) continue;
+                seen.add(k);
+                merged.push({ tag: item.tag, hint: item.count });
+              }
+              return merged
                 .filter((item) => !q || item.tag.toLowerCase().includes(q))
                 .slice(0, 12)
-                .map((item) => ({ value: `#${item.tag} `, html: `#${escapeHtml(item.tag)} <small style="opacity:.6">(${item.count})</small>` }));
+                .map((item) => ({
+                  value: `#${item.tag} `,
+                  html: `#${escapeHtml(item.tag)} <small style="opacity:.6">(${escapeHtml(item.hint)})</small>`,
+                }));
             },
           },
         ],
@@ -236,6 +292,7 @@ function buildVditor(mode) {
         markDirty();
       },
       after() {
+        v.vditor?.lute?.SetHashtag?.(true);
         state.vditor = v;
         state.vditorReady = true;
         installImageObserver();
@@ -469,46 +526,57 @@ function markDirty() {
 }
 
 async function saveCurrentNote({ force = false } = {}) {
-  if (!state.activeNote || !state.activeNote.editable || state.saving) return;
+  if (!state.activeNote || !state.activeNote.editable) return false;
+  if (state.savePromise) {
+    await state.savePromise;
+    if (!state.dirty && !force) return true;
+  }
   clearTimeout(state.saveTimer);
   const target = state.activeNote;
   const content = state.vditor.getValue();
-  if (!force && content === target.baseContent && !state.dirty) return;
+  if (!force && content === target.baseContent && !state.dirty) return true;
 
+  let ok = false;
   state.saving = true;
   setStatus("Saving…", "idle");
-  try {
-    const res = await api.saveNote(target.path, content, target.sha256, { force });
-    if (state.activeNote?.path === target.path) {
-      state.activeNote.sha256 = res.sha256;
-      state.activeNote.baseContent = content;
-      state.dirty = false;
-      clearBanner();
-      setStatus("Saved", "saved");
+  state.savePromise = (async () => {
+    try {
+      const res = await api.saveNote(target.path, content, target.sha256, { force });
+      if (state.activeNote?.path === target.path) {
+        state.activeNote.sha256 = res.sha256;
+        state.activeNote.baseContent = content;
+        state.dirty = false;
+        clearBanner();
+        setStatus("Saved", "saved");
+      }
+      await offline?.clearQueued(target.path);
+      await offline?.putCachedNote({ path: target.path, content, sha256: res.sha256, mtimeMs: res.mtimeMs });
+      ok = true;
+    } catch (err) {
+      if (err.status === 409) {
+        setStatus("Conflict", "conflict");
+        showConflictBanner(target, content, err.data);
+      } else if (offline?.isEnabled()) {
+        await offline.queueSave({
+          path: target.path,
+          content,
+          baseSha256: target.sha256,
+          baseContent: target.baseContent,
+        });
+        setStatus(`Offline (${(await offline.queuedCount())})`, "offline");
+      } else {
+        setStatus("Save failed", "error");
+        showBanner(`Save failed: ${err.message}`, [
+          { label: "Retry", primary: true, onClick: () => saveCurrentNote() },
+        ]);
+      }
+    } finally {
+      state.saving = false;
+      state.savePromise = null;
     }
-    await offline?.clearQueued(target.path);
-    await offline?.putCachedNote({ path: target.path, content, sha256: res.sha256, mtimeMs: res.mtimeMs });
-  } catch (err) {
-    if (err.status === 409) {
-      setStatus("Conflict", "conflict");
-      showConflictBanner(target, content, err.data);
-    } else if (offline?.isEnabled()) {
-      await offline.queueSave({
-        path: target.path,
-        content,
-        baseSha256: target.sha256,
-        baseContent: target.baseContent,
-      });
-      setStatus(`Offline (${(await offline.queuedCount())})`, "offline");
-    } else {
-      setStatus("Save failed", "error");
-      showBanner(`Save failed: ${err.message}`, [
-        { label: "Retry", primary: true, onClick: () => saveCurrentNote() },
-      ]);
-    }
-  } finally {
-    state.saving = false;
-  }
+  })();
+  await state.savePromise;
+  return ok;
 }
 
 function showConflictBanner(target, localContent, serverData) {
@@ -627,6 +695,337 @@ function sendToPi({ forceRef = false } = {}) {
   }
 }
 
+// ---------------- mdLM-style #llm_prompt inquiry dispatch ----------------
+
+function isLocalHost() {
+  return location.hostname === "127.0.0.1" || location.hostname === "localhost" || location.hostname === "[::1]";
+}
+
+function piWebSessionUrl(sessionId) {
+  const encoded = encodeURIComponent(sessionId);
+  if (isLocalHost()) {
+    const base = (state.config?.inquiry?.piWebUrl || "http://127.0.0.1:30141").replace(/\/+$/, "");
+    return `${base}/?session=${encoded}`;
+  }
+  return `${location.origin}/?session=${encoded}`;
+}
+
+function headingTextFromDom(el) {
+  if (!el) return "";
+  const clone = el.cloneNode(true);
+  for (const m of clone.querySelectorAll(".vditor-ir__marker--heading, .vditor-ir__marker")) {
+    m.remove();
+  }
+  return normalizeHeadingForCompare(clone.textContent || "");
+}
+
+function isInsideNestedBlock(el, resetRoot) {
+  let cur = el.parentElement;
+  while (cur && cur !== resetRoot) {
+    if (cur.tagName === "BLOCKQUOTE" || cur.tagName === "PRE") return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function getCursorHeading(markdown = state.vditorReady ? state.vditor.getValue() : "") {
+  const editorRoot = document.getElementById("editor");
+  if (!editorRoot) return null;
+
+  const headings = findHeadings(markdown);
+  if (state.mode === "sv") {
+    const sv = editorRoot.querySelector("textarea.vditor-sv");
+    if (!sv) return null;
+    const source = sv.value.replace(/\r\n/g, "\n");
+    const pos = Math.max(0, Math.min(sv.selectionStart ?? 0, source.length));
+    const lineIdx = source.slice(0, pos).split("\n").length - 1;
+    const svHeadings = findHeadings(source);
+    const idx = findHeadingIndexAtLine(source, lineIdx);
+    if (idx < 0 || !svHeadings[idx]) return null;
+    return { headingIndex: idx, expectedHeading: svHeadings[idx].rawHeading };
+  }
+
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  const selector = state.mode === "wysiwyg" ? ".vditor-wysiwyg pre.vditor-reset" : ".vditor-ir pre.vditor-reset";
+  const resetRoot = editorRoot.querySelector(selector);
+  if (!resetRoot || !resetRoot.contains(range.startContainer)) return null;
+
+  const domHeadings = [...resetRoot.querySelectorAll("h1, h2, h3, h4, h5, h6")].filter(
+    (h) => !isInsideNestedBlock(h, resetRoot),
+  );
+  if (!domHeadings.length) return null;
+
+  let caretNode = range.startContainer.nodeType === Node.ELEMENT_NODE
+    ? range.startContainer
+    : range.startContainer.parentElement;
+  let block = caretNode;
+  while (block && block !== resetRoot && block.parentElement !== resetRoot) {
+    block = block.parentElement;
+  }
+
+  let matchedDom = null;
+  if (block && block !== resetRoot) {
+    if (/^H[1-6]$/.test(block.tagName) && domHeadings.includes(block)) {
+      matchedDom = block;
+    } else {
+      let cur = block.previousElementSibling;
+      while (cur) {
+        if (/^H[1-6]$/.test(cur.tagName) && domHeadings.includes(cur)) {
+          matchedDom = cur;
+          break;
+        }
+        cur = cur.previousElementSibling;
+      }
+    }
+  } else if (caretNode === resetRoot) {
+    const child = resetRoot.childNodes[Math.max(0, range.startOffset - 1)];
+    if (child && child.nodeType === Node.ELEMENT_NODE) {
+      let cur = child;
+      while (cur) {
+        if (/^H[1-6]$/.test(cur.tagName) && domHeadings.includes(cur)) {
+          matchedDom = cur;
+          break;
+        }
+        cur = cur.previousElementSibling;
+      }
+    }
+  }
+
+  if (!matchedDom) return null;
+  const domIdx = domHeadings.indexOf(matchedDom);
+  if (domIdx >= 0 && domHeadings.length === headings.length) {
+    return { headingIndex: domIdx, expectedHeading: headings[domIdx].rawHeading };
+  }
+
+  const domLevel = Number(matchedDom.tagName[1]);
+  const domText = headingTextFromDom(matchedDom);
+  const candidates = headings.filter(
+    (h) => h.level === domLevel && normalizeHeadingForCompare(h.rawTitle) === domText,
+  );
+  if (candidates.length === 1) {
+    return { headingIndex: candidates[0].index, expectedHeading: candidates[0].rawHeading };
+  }
+  if (candidates.length > 1) {
+    const sameIdx = domHeadings.slice(0, domIdx).filter(
+      (h) => Number(h.tagName[1]) === domLevel && headingTextFromDom(h) === domText,
+    ).length;
+    const picked = candidates[Math.min(sameIdx, candidates.length - 1)];
+    return { headingIndex: picked.index, expectedHeading: picked.rawHeading };
+  }
+  return null;
+}
+
+function replaceEditorContentClean(content, sha256) {
+  state.loadingNote = true;
+  state.activeNote.sha256 = sha256;
+  state.activeNote.baseContent = content;
+  state.dirty = false;
+  clearTimeout(state.saveTimer);
+  state.vditor.setValue(content, true);
+  setStatus("Saved", "saved");
+  requestAnimationFrame(() => {
+    rewritePreviewImages();
+    setTimeout(() => {
+      rewritePreviewImages();
+      state.loadingNote = false;
+    }, 80);
+  });
+}
+
+async function restoreRemovedInquiry(targetPath, preSendContent, expectedSha256) {
+  if (!state.activeNote || state.activeNote.path !== targetPath) return;
+  try {
+    const res = await api.saveNote(targetPath, preSendContent, expectedSha256);
+    if (state.activeNote?.path === targetPath) {
+      replaceEditorContentClean(preSendContent, res.sha256);
+      showToast("Restored section in note");
+    }
+  } catch (err) {
+    showToast(`Undo failed: ${err.message}`, { duration: 5000 });
+  }
+}
+
+function formatSentLabel(item) {
+  const ignoredNote = item.ignoredEffort ? ` (ignored #${item.ignoredEffort}, using ${item.thinking})` : "";
+  if (item.isFollowup) {
+    const shortId = item.sessionId.slice(0, 8);
+    const modelNote = item.model ? ` (${item.model} · ${item.thinking}${ignoredNote})` : "";
+    return `Sent follow-up to #${shortId}${modelNote}`;
+  }
+  return `Sent to ${item.model} · ${item.thinking}${ignoredNote}`;
+}
+
+async function sendInquiryAtCursor() {
+  if (!state.activeNote || !state.vditorReady) {
+    showToast("Open a note first");
+    return false;
+  }
+  if (!state.activeNote.editable) {
+    showToast("Note is read-only");
+    return false;
+  }
+  if (state.sendingInquiry) return false;
+
+  const triggerTag = state.config?.inquiry?.triggerTag || DEFAULT_TRIGGER_TAG;
+  const models = state.config?.inquiry?.models || DEFAULT_MODEL_SPECS;
+  const markdown = state.vditor.getValue();
+  const cursor = getCursorHeading(markdown);
+  if (!cursor) {
+    showToast(`Place the cursor inside a heading with #${triggerTag} and a model or #session_id tag`, { duration: 4000 });
+    return false;
+  }
+
+  const preflight = parseInquiryAt(markdown, {
+    headingIndex: cursor.headingIndex,
+    expectedHeading: cursor.expectedHeading,
+    triggerTag,
+    models,
+  });
+  if (!preflight.ok) {
+    showToast(preflight.error, { duration: 4500 });
+    return false;
+  }
+
+  const target = state.activeNote;
+  state.sendingInquiry = true;
+  setStatus("Sending…", "idle");
+  try {
+    const savedOk = await saveCurrentNote();
+    if (!savedOk || state.activeNote?.path !== target.path) {
+      if (els.statusPill.dataset.state === "idle") setStatus("Save failed", "error");
+      showToast("Could not save note before sending inquiry", { duration: 4500 });
+      return false;
+    }
+
+    const preSendContent = state.activeNote.baseContent;
+    const res = await api.sendInquiry({
+      path: target.path,
+      baseSha256: state.activeNote.sha256,
+      headingIndex: cursor.headingIndex,
+      expectedHeading: cursor.expectedHeading,
+    });
+
+    const sessionUrl = piWebSessionUrl(res.sessionId);
+    const label = formatSentLabel(res);
+    if (res.noteUpdated && state.activeNote?.path === target.path) {
+      replaceEditorContentClean(res.updatedContent, res.sha256);
+      showToast(label, {
+        duration: 8000,
+        actions: [
+          { label: "Open", href: sessionUrl },
+          { label: "Undo", onClick: () => restoreRemovedInquiry(target.path, preSendContent, res.sha256) },
+        ],
+      });
+    } else {
+      setStatus("Saved", "saved");
+      showBanner(`${label}, but the note changed on disk so the section was kept.`, [
+        { label: "Open in pi-web", primary: true, onClick: () => window.open(sessionUrl, "_blank", "noopener") },
+        { label: "Dismiss", onClick: () => clearBanner() },
+      ]);
+    }
+    return true;
+  } catch (err) {
+    setStatus("Error", "error");
+    showToast(`Send failed: ${err.message}`, { duration: 5500 });
+    return false;
+  } finally {
+    state.sendingInquiry = false;
+  }
+}
+
+async function sendAllInquiries() {
+  if (!state.activeNote || !state.vditorReady) {
+    showToast("Open a note first");
+    return false;
+  }
+  if (!state.activeNote.editable) {
+    showToast("Note is read-only");
+    return false;
+  }
+  if (state.sendingInquiry) return false;
+
+  const triggerTag = state.config?.inquiry?.triggerTag || DEFAULT_TRIGGER_TAG;
+  const models = state.config?.inquiry?.models || DEFAULT_MODEL_SPECS;
+  const markdown = state.vditor.getValue();
+  const preScan = scanInquiries(markdown, { triggerTag, models });
+  if (preScan.tasks.length === 0) {
+    if (preScan.issues.length > 0) {
+      showBanner(`Skipped ${preScan.issues.length} #${triggerTag} heading(s): ${preScan.issues[0].error}`, [
+        { label: "Dismiss", onClick: () => clearBanner() },
+      ]);
+      return false;
+    }
+    showToast(`No #${triggerTag} inquiries found in this note`, { duration: 3500 });
+    return false;
+  }
+
+  const target = state.activeNote;
+  state.sendingInquiry = true;
+  setStatus("Sending…", "idle");
+  try {
+    const savedOk = await saveCurrentNote();
+    if (!savedOk || state.activeNote?.path !== target.path) {
+      if (els.statusPill.dataset.state === "idle") setStatus("Save failed", "error");
+      showToast("Could not save note before sending inquiries", { duration: 4500 });
+      return false;
+    }
+
+    const preSendContent = state.activeNote.baseContent;
+    const res = await api.sendAllInquiries({
+      path: target.path,
+      baseSha256: state.activeNote.sha256,
+    });
+
+    const sent = res.sent || [];
+    const skipped = [...(res.failed || []), ...(res.issues || [])];
+    if (res.noteUpdated && state.activeNote?.path === target.path) {
+      replaceEditorContentClean(res.updatedContent, res.sha256);
+    } else {
+      setStatus(skipped.length && !sent.length ? "Error" : "Saved", skipped.length && !sent.length ? "error" : "saved");
+    }
+
+    if (sent.length === 0 && skipped.length > 0) {
+      showBanner(`Nothing sent — ${skipped.length} heading(s) skipped: ${skipped[0].error}`, [
+        { label: "Dismiss", onClick: () => clearBanner() },
+      ]);
+      return false;
+    }
+
+    const summary = sent.length === 1
+      ? formatSentLabel(sent[0])
+      : `Sent ${sent.length} inquiries`;
+    const skipNote = skipped.length > 0 ? ` · ${skipped.length} skipped` : "";
+    const actions = [];
+    if (sent.length === 1) {
+      actions.push({ label: "Open", href: piWebSessionUrl(sent[0].sessionId) });
+    }
+    if (res.noteUpdated) {
+      actions.push({ label: "Undo", onClick: () => restoreRemovedInquiry(target.path, preSendContent, res.sha256) });
+    }
+    showToast(`${summary}${skipNote}`, { duration: 8000, actions });
+
+    if (sent.length > 0 && !res.noteUpdated) {
+      showBanner(`${summary}, but the note changed on disk so sent sections were kept.`, [
+        { label: "Dismiss", onClick: () => clearBanner() },
+      ]);
+    } else if (skipped.length > 0) {
+      const detail = skipped.map((s) => s.error).join("; ");
+      showBanner(`Sent ${sent.length}, kept ${skipped.length} skipped heading(s) in note: ${detail}`, [
+        { label: "Dismiss", onClick: () => clearBanner() },
+      ]);
+    }
+    return true;
+  } catch (err) {
+    setStatus("Error", "error");
+    showToast(`Send all failed: ${err.message}`, { duration: 5500 });
+    return false;
+  } finally {
+    state.sendingInquiry = false;
+  }
+}
+
 // ---------------- SSE watch ----------------
 
 function connectWatch() {
@@ -638,7 +1037,7 @@ function connectWatch() {
     try { data = JSON.parse(ev.data); } catch { return; }
     const paths = data.paths || [];
     refreshNotes();
-    if (!state.activeNote) return;
+    if (!state.activeNote || state.sendingInquiry) return;
     const activeNfc = state.activeNote.path.normalize("NFC");
     const hit = paths.some((p) => p === state.activeNote.path || p.normalize("NFC") === activeNfc);
     if (!hit) return;
@@ -760,7 +1159,9 @@ function wireEvents() {
     if (!btn) return;
     els.menuPop.hidden = true;
     const action = btn.dataset.action;
-    if (action === "send-ref") sendToPi({ forceRef: true });
+    if (action === "send-inquiry") sendInquiryAtCursor();
+    else if (action === "send-all-inquiries") sendAllInquiries();
+    else if (action === "send-ref") sendToPi({ forceRef: true });
     else if (action === "copy-path") {
       if (!state.activeNote) return;
       await navigator.clipboard?.writeText(state.activeNote.absPath);
@@ -780,6 +1181,19 @@ function wireEvents() {
       window.open(location.href, "_blank", "noopener");
     }
   });
+
+  window.addEventListener("keydown", (e) => {
+    if (!e.isComposing && e.shiftKey && e.key === "Enter" && (e.metaKey !== e.ctrlKey)) {
+      const editorRoot = document.getElementById("editor");
+      if (state.activeNote && editorRoot && (editorRoot.contains(document.activeElement) || editorRoot.contains(window.getSelection()?.anchorNode || null))) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.ctrlKey) sendAllInquiries();
+        else sendInquiryAtCursor();
+        return;
+      }
+    }
+  }, true);
 
   window.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
@@ -870,6 +1284,9 @@ async function boot() {
     getValue: () => (state.vditorReady ? state.vditor.getValue() : ""),
     openNote,
     saveCurrentNote,
+    getCursorHeading,
+    sendInquiryAtCursor,
+    sendAllInquiries,
   };
 }
 

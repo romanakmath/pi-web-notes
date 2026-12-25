@@ -87,3 +87,23 @@ export async function mergeNote({ baseContent, localContent, serverContent }) {
     }),
   );
 }
+
+export async function sendInquiry({ path, baseSha256, headingIndex, expectedHeading }) {
+  return parseJson(
+    await fetch("./api/inquiry/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, baseSha256, headingIndex, expectedHeading }),
+    }),
+  );
+}
+
+export async function sendAllInquiries({ path, baseSha256 }) {
+  return parseJson(
+    await fetch("./api/inquiry/send-all", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, baseSha256 }),
+    }),
+  );
+}

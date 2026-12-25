@@ -1,4 +1,4 @@
-import { resolve, dirname } from "node:path";
+import { resolve, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -7,6 +7,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 export const APP_ROOT = resolve(HERE, "..");
 export const PUBLIC_DIR = resolve(APP_ROOT, "public");
 export const VDITOR_DIST = resolve(APP_ROOT, "node_modules/vditor/dist");
+export const CUSTOM_LUTE_FILE = resolve(APP_ROOT, "vendor/lute/lute.min.js");
 
 // Active subset only (~10.1 MB raw / ~3.0 MB gzip vs 21.9 MB full dist).
 export const VDITOR_ALLOW_PREFIXES = [
@@ -76,5 +77,10 @@ export function loadConfig(overrides = {}) {
     ],
     vditorVersion: readVditorVersion(),
     watchVault: overrides.watchVault ?? true,
+    piWebUrl: String(overrides.piWebUrl ?? process.env.PI_WEB_URL ?? "http://127.0.0.1:30141").replace(/\/+$/, ""),
+    piWebEnvFile: overrides.piWebEnvFile ?? process.env.PI_WEB_ENV_FILE ?? join(homedir(), ".pi/agent/pi-web.env"),
+    piWebPassword: overrides.piWebPassword ?? null,
+    piWebTimeoutMs: Number(overrides.piWebTimeoutMs ?? 30000),
+    inquiryTriggerTag: String(overrides.inquiryTriggerTag ?? "llm_prompt").replace(/^#/, ""),
   };
 }
