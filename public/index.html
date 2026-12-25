@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>pi-web-notes</title>
+  <link rel="stylesheet" href="./vditor/dist/index.css" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app">
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+    <aside id="sidebar" class="sidebar" aria-label="Notes">
+      <div class="sidebar-head">
+        <div class="search-wrap">
+          <input id="search-input" type="search" placeholder="Search notes…" autocomplete="off" spellcheck="false" />
+          <button id="search-clear" class="icon-btn" type="button" title="Clear search" hidden>×</button>
+        </div>
+        <button id="new-note-btn" class="btn btn-primary btn-sm" type="button" title="New note">+ New</button>
+      </div>
+
+      <div class="sidebar-filters">
+        <div class="pill-row">
+          <button id="filter-wp" class="pill is-active" type="button">World-perspectives</button>
+          <button id="filter-all" class="pill" type="button">All</button>
+          <select id="folder-select" class="select-sm" aria-label="Folder filter">
+            <option value="">Folder…</option>
+          </select>
+        </div>
+        <div class="filter-meta">
+          <label class="check-label">
+            <input id="hidden-toggle" type="checkbox" />
+            <span>Trash / Conflicts</span>
+          </label>
+          <select id="sort-select" class="select-sm" aria-label="Sort order">
+            <option value="mtime">Recent</option>
+            <option value="name">Name</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="note-count" class="note-count">Loading…</div>
+      <ul id="note-list" class="note-list" role="listbox" aria-label="Note list"></ul>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <button id="sidebar-toggle" class="icon-btn" type="button" title="Toggle notes sidebar">☰</button>
+        <button id="note-title" class="note-title" type="button" title="Click to rename">Select a note</button>
+        <span id="status-pill" class="status-pill" data-state="idle">Ready</span>
+
+        <div class="topbar-actions">
+          <div class="mode-group" role="group" aria-label="Editor mode">
+            <button type="button" class="mode-btn is-active" data-mode="ir">IR</button>
+            <button type="button" class="mode-btn" data-mode="sv">SV</button>
+            <button type="button" class="mode-btn" data-mode="wysiwyg">Rich</button>
+          </div>
+          <button id="outline-toggle" class="btn btn-sm" type="button" title="Toggle heading outline">Outline</button>
+          <button id="send-pi-btn" class="btn btn-sm" type="button" title="Insert selection or @note reference into pi-web composer">To pi</button>
+          <div class="menu-wrap">
+            <button id="menu-btn" class="icon-btn" type="button" title="More actions" aria-haspopup="true" aria-expanded="false">⋯</button>
+            <div id="menu-pop" class="menu-pop" hidden>
+              <button type="button" data-action="send-ref">Send @path to pi</button>
+              <button type="button" data-action="copy-path">Copy absolute path</button>
+              <button type="button" data-action="save-conflict-copy">Save conflict copy</button>
+              <button type="button" data-action="rename">Rename note</button>
+              <hr />
+              <button type="button" data-action="toggle-theme">Theme: <span id="theme-label">Auto</span></button>
+              <button type="button" data-action="toggle-offline">Offline cache: <span id="offline-label">Off</span></button>
+              <button type="button" data-action="popout">Open in new tab</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div id="banner" class="banner" hidden role="alert">
+        <span id="banner-text" class="banner-text"></span>
+        <div id="banner-actions" class="banner-actions"></div>
+      </div>
+
+      <div id="empty-state" class="empty-state">
+        <p>Select a note on the left or create a new one.</p>
+        <p class="muted">All of <code>~/Notes</code> except <code>pi-web-conversations/</code>. Trash &amp; conflicts are behind the toggle.</p>
+      </div>
+
+      <div id="editor-wrap" class="editor-wrap" hidden>
+        <div id="editor"></div>
+      </div>
+
+      <div id="toast" class="toast" hidden role="status"></div>
+    </main>
+  </div>
+
+  <script src="./vditor/dist/index.min.js"></script>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

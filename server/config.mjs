@@ -1,0 +1,80 @@
+import { resolve, dirname } from "node:path";
+import { homedir } from "node:os";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+export const APP_ROOT = resolve(HERE, "..");
+export const PUBLIC_DIR = resolve(APP_ROOT, "public");
+export const VDITOR_DIST = resolve(APP_ROOT, "node_modules/vditor/dist");
+
+// Active subset only (~10.1 MB raw / ~3.0 MB gzip vs 21.9 MB full dist).
+export const VDITOR_ALLOW_PREFIXES = [
+  "index.css",
+  "index.min.js",
+  "css/content-theme/",
+  "js/lute/",
+  "js/icons/",
+  "js/i18n/",
+  "js/katex/",
+  "js/highlight.js/",
+  "js/mermaid/",
+];
+
+export const ALWAYS_EXCLUDED_NAMES = new Set([
+  ".git",
+  "pi-web-conversations",
+  ".trash",
+  ".DS_Store",
+]);
+
+export const TOGGLE_HIDDEN_NAMES = new Set([
+  "Trash",
+  "@Trash",
+  ".miaoyan-conflicts",
+]);
+
+export const NOTE_EXTENSIONS = new Set([".md", ".markdown", ".txt"]);
+export const ASSET_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".svg",
+  ".bmp",
+  ".pdf",
+]);
+
+export const MAX_NOTE_BYTES = 4 * 1024 * 1024; // 4 MiB
+
+export function readVditorVersion() {
+  try {
+    const pkg = JSON.parse(readFileSync(resolve(APP_ROOT, "node_modules/vditor/package.json"), "utf8"));
+    return String(pkg.version || "0");
+  } catch {
+    return "0";
+  }
+}
+
+export function loadConfig(overrides = {}) {
+  const envHosts = (process.env.NOTES_ALLOWED_HOSTS || "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  return {
+    host: overrides.host ?? process.env.NOTES_HOST ?? "127.0.0.1",
+    port: Number(overrides.port ?? process.env.NOTES_PORT ?? 30142),
+    vaultRoot: resolve(overrides.vaultRoot ?? process.env.NOTES_VAULT ?? `${homedir()}/Notes`),
+    allowedHosts: new Set(["127.0.0.1", "localhost", "::1", ...envHosts, ...(overrides.allowedHosts ?? [])]),
+    frameAncestors: overrides.frameAncestors ?? [
+      "'self'",
+      "http://127.0.0.1:30141",
+      "http://localhost:30141",
+      ...envHosts.map((h) => `https://${h}`),
+    ],
+    vditorVersion: readVditorVersion(),
+    watchVault: overrides.watchVault ?? true,
+  };
+}

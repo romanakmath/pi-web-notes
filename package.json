@@ -1,0 +1,30 @@
+{
+  "name": "pi-web-notes",
+  "version": "1.0.0",
+  "description": "Independent Vditor-based Markdown notes app designed to sit cleanly beside pi-web",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --test test/vault.test.mjs test/server.test.mjs",
+    "start": "node server/main.mjs",
+    "e2e": "node test/e2e-browser.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/romanakmath/pi-web-notes.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/romanakmath/pi-web-notes/issues"
+  },
+  "homepage": "https://github.com/romanakmath/pi-web-notes#readme",
+  "private": "true",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "vditor": "^4.0.1"
+  }
+}
