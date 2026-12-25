@@ -590,3 +590,35 @@ test("POST /api/tasks/archive moves completed tasks into a sibling 'Archived tas
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("GET /api/config exposes noteExtensions and scopes CORS to allowed parent origins", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pwn-cors-"));
+  mkdirSync(join(dir, "World-perspectives"), { recursive: true });
+  const app = createNotesServer({
+    port: 0,
+    vaultRoot: dir,
+    frameAncestors: ["'self'", "http://127.0.0.1:30141"],
+  });
+  const { port } = await app.listen();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const allowed = await fetch(`${base}/api/config`, {
+      headers: { Origin: "http://127.0.0.1:30141" },
+    });
+    assert.equal(allowed.status, 200);
+    assert.equal(allowed.headers.get("access-control-allow-origin"), "http://127.0.0.1:30141");
+    assert.equal(allowed.headers.get("vary"), "Origin");
+    const cfg = await allowed.json();
+    assert.ok(Array.isArray(cfg.noteExtensions) && cfg.noteExtensions.includes(".md"));
+    assert.deepEqual(cfg.parentOrigins, ["http://127.0.0.1:30141"]);
+
+    const denied = await fetch(`${base}/api/config`, {
+      headers: { Origin: "https://evil.example" },
+    });
+    assert.equal(denied.status, 200);
+    assert.equal(denied.headers.get("access-control-allow-origin"), null);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

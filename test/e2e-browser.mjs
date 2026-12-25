@@ -57,6 +57,31 @@ const busyFollowUpId = "bbbb1111-2222-3333-4444-555566667777";
 const piWebCalls = [];
 let piWebSeq = 0;
 const mockPiWeb = http.createServer((req, res) => {
+  if (req.method === "GET" && req.url.startsWith("/harness")) {
+    const q = new URL(req.url, "http://127.0.0.1");
+    const iframeSrc = q.searchParams.get("src") || "";
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.end(`<!doctype html><html><body><iframe id="notes" src="${iframeSrc.replace(/"/g, "&quot;")}" style="width:900px;height:700px;border:0"></iframe><script>
+      window.__msgs = [];
+      window.__ready = null;
+      window.addEventListener("message", (e) => {
+        window.__msgs.push({ origin: e.origin, data: e.data });
+        if (e.data && e.data.type === "pi-notes:ready") window.__ready = e.data;
+      });
+      window.__sendOpen = (msg, targetOrigin) => new Promise((resolve) => {
+        const requestId = "req-" + Math.random().toString(36).slice(2);
+        const handler = (e) => {
+          if (e.data && e.data.type === "pi-notes:open-result" && e.data.requestId === requestId) {
+            window.removeEventListener("message", handler);
+            resolve({ origin: e.origin, data: e.data });
+          }
+        };
+        window.addEventListener("message", handler);
+        document.getElementById("notes").contentWindow.postMessage({ type: "pi-notes:open", requestId, ...msg }, targetOrigin);
+      });
+    </script></body></html>`);
+    return;
+  }
   let raw = "";
   req.on("data", (c) => { raw += c; });
   req.on("end", () => {
@@ -100,10 +125,13 @@ const mockPiWeb = http.createServer((req, res) => {
 await new Promise((r) => mockPiWeb.listen(0, "127.0.0.1", r));
 const mockPiWebPort = mockPiWeb.address().port;
 
+const mockPiWebUrl = `http://127.0.0.1:${mockPiWebPort}`;
+
 const app = createNotesServer({
   port: 0,
   vaultRoot: vaultDir,
-  piWebUrl: `http://127.0.0.1:${mockPiWebPort}`,
+  piWebUrl: mockPiWebUrl,
+  frameAncestors: ["'self'", mockPiWebUrl],
 });
 const { port } = await app.listen();
 const baseUrl = `http://127.0.0.1:${port}`;
@@ -146,7 +174,7 @@ try {
       m.error ? p.rej(new Error(m.error.message)) : p.res(m.result);
     } else if (m.method === "Network.requestWillBeSent") {
       const u = m.params.request.url;
-      if (!u.startsWith(baseUrl) && !u.startsWith("data:") && !u.startsWith("blob:") && u !== "about:blank") external.push(u);
+      if (!u.startsWith(baseUrl) && !u.startsWith(mockPiWebUrl) && !u.startsWith("data:") && !u.startsWith("blob:") && u !== "about:blank") external.push(u);
     } else if (m.method === "Runtime.exceptionThrown") {
       exceptions.push(m.params.exceptionDetails.text + " " + (m.params.exceptionDetails.exception?.description || ""));
     } else if (m.method === "Runtime.consoleAPICalled" && m.params.type === "error") {
@@ -689,6 +717,117 @@ try {
   assert.equal(mobile.overflowX, false, "no horizontal overflow on mobile");
   if (mobile.hasOutlineEl) assert.equal(mobile.outlineDisplay, "none", "outline must be hidden on mobile");
   console.log("PASS  mobile viewport", JSON.stringify(mobile));
+
+  // Source-line URL boot, IR/Rich/SV jump, dirty preservation, round-trip, 404, and postMessage bridge.
+  await cdp("Emulation.clearDeviceMetricsOverride");
+  const linesRel = "World-perspectives/Lines.md";
+  const linesContent = [
+    "---",          // 1
+    "title: Lines", // 2
+    "---",          // 3
+    "",             // 4
+    "# Top",        // 5
+    "",             // 6
+    "- item 1",     // 7
+    "  - nested",   // 8
+    "- item 2",     // 9
+    "",             // 10
+    "Target line",  // 11
+    "Second line",  // 12
+    "",             // 13
+    "| A | B |",    // 14
+    "| - | - |",    // 15
+    "| 1 | 2 |",    // 16
+    "",             // 17
+  ].join("\n");
+  writeFileSync(join(vaultDir, linesRel), linesContent, "utf8");
+
+  await cdp("Page.navigate", { url: `${baseUrl}/?note=${encodeURIComponent(linesRel)}&lines=11-12` });
+  for (let i = 0; i < 50; i++) {
+    const ok = await ev("Boolean(window.__piWebNotes?.getState().activePath === 'World-perspectives/Lines.md' && document.querySelectorAll('#editor .pwn-line-highlight').length > 0)");
+    if (ok) break;
+    await sleep(150);
+  }
+  const irHi = await ev(`[...document.querySelectorAll('#editor .pwn-line-highlight')].map(el => ({ tag: el.tagName, s: el.dataset.lineStart, e: el.dataset.lineEnd, text: el.textContent.trim() }))`);
+  assert.equal(irHi.length, 1, `expected 1 highlighted IR block for lines 11-12, got: ${JSON.stringify(irHi)}`);
+  assert.equal(irHi[0].s, "11");
+  assert.equal(irHi[0].e, "12");
+  assert.equal(await ev("window.__piWebNotes.getState().dirty"), false, "URL boot + highlight must not dirty note");
+  assert.equal(await ev("window.__piWebNotes.getValue().includes('data-line-')"), false, "getValue must never leak data-line-*");
+  assert.equal(readFileSync(join(vaultDir, linesRel), "utf8"), linesContent, "disk file untouched after URL boot + jump");
+  console.log("PASS  URL boot ?note=&lines= highlights exact IR block with zero dirty/leak");
+
+  // Nested list item line 8 picks only the nested <li>.
+  const nestedJump = await ev("window.__piWebNotes.jumpToLines('L8')");
+  assert.equal(nestedJump.highlighted, 1);
+  const nestedHi = await ev(`[...document.querySelectorAll('#editor .pwn-line-highlight')].map(el => ({ tag: el.tagName, s: el.dataset.lineStart, e: el.dataset.lineEnd, text: el.textContent.trim() }))`);
+  assert.deepEqual(nestedHi, [{ tag: "LI", s: "8", e: "8", text: "nested" }]);
+  console.log("PASS  IR nested list item #L8 selects only inner <li>");
+
+  // Rich (WYSIWYG) mode jump works identically.
+  await ev("document.querySelector('.mode-btn[data-mode=\"wysiwyg\"]').click()");
+  await sleep(600);
+  const richJump = await ev("window.__piWebNotes.jumpToLines('14-16')");
+  assert.equal(richJump.jumped, true);
+  const richHi = await ev(`[...document.querySelectorAll('#editor .pwn-line-highlight')].map(el => ({ tag: el.tagName, s: el.dataset.lineStart, e: el.dataset.lineEnd }))`);
+  assert.ok(richHi.length === 1 && richHi[0].tag === "TABLE" && richHi[0].s === "14" && richHi[0].e === "16", `unexpected Rich highlight: ${JSON.stringify(richHi)}`);
+  console.log("PASS  Rich (WYSIWYG) mode highlights table 14-16");
+
+  // SV mode exact textarea offset + past-EOF clamp toast.
+  await ev("document.querySelector('.mode-btn[data-mode=\"sv\"]').click()");
+  await sleep(500);
+  const svSel = await ev(`(() => { const r = window.__piWebNotes.jumpToLines('11-12'); const sv = document.querySelector('textarea.vditor-sv'); return { r, sel: sv.value.slice(sv.selectionStart, sv.selectionEnd) }; })()`);
+  assert.equal(svSel.sel, "Target line\nSecond line");
+  const svClamp = await ev("window.__piWebNotes.jumpToLines('999')");
+  assert.equal(svClamp.clamped, true);
+  assert.ok((await ev("document.getElementById('toast').textContent")).includes("past end of note"));
+  await ev("document.querySelector('.mode-btn[data-mode=\"ir\"]').click()");
+  await sleep(500);
+  console.log("PASS  SV mode exact selection offsets + past-EOF clamp");
+
+  // 404 clears stale editor and shows straightforward Not found banner.
+  const missRes = await ev("window.__piWebNotes.openNote('World-perspectives/Organization.md')");
+  assert.equal(missRes.ok, false);
+  assert.equal(missRes.status, 404);
+  const missDom = await ev(`({
+    activePath: window.__piWebNotes.getState().activePath,
+    editorHidden: document.getElementById('editor-wrap').hidden,
+    emptyHidden: document.getElementById('empty-state').hidden,
+    banner: document.getElementById('banner-text').textContent,
+    status: document.getElementById('status-pill').textContent,
+  })`);
+  assert.deepEqual(missDom, {
+    activePath: null,
+    editorHidden: true,
+    emptyHidden: false,
+    banner: "Not found: World-perspectives/Organization.md",
+    status: "Not found",
+  });
+  console.log("PASS  404 clears stale editor and shows Not found banner");
+
+  // Cross-frame parent harness: pi-notes:ready + pi-notes:open -> pi-notes:open-result.
+  const harnessSrc = `${baseUrl}/?note=${encodeURIComponent(linesRel)}&lines=11-12`;
+  await cdp("Page.navigate", { url: `${mockPiWebUrl}/harness?src=${encodeURIComponent(harnessSrc)}` });
+  for (let i = 0; i < 60; i++) {
+    const r = await ev("Boolean(window.__ready)");
+    if (r) break;
+    await sleep(150);
+  }
+  const readyMsg = await ev("window.__ready");
+  assert.ok(readyMsg && readyMsg.vaultRoot, `expected pi-notes:ready with vaultRoot, got: ${JSON.stringify(readyMsg)}`);
+  const openOk = await ev(`window.__sendOpen({ relPath: ${JSON.stringify(linesRel)}, lines: "L11-L12" }, ${JSON.stringify(baseUrl)})`);
+  assert.equal(openOk.data.ok, true);
+  assert.equal(openOk.data.highlighted, 1);
+  const openMiss = await ev(`window.__sendOpen({ relPath: "World-perspectives/Organization.md" }, ${JSON.stringify(baseUrl)})`);
+  assert.equal(openMiss.data.ok, false);
+  assert.equal(openMiss.data.status, 404);
+  const openBad = await ev(`window.__sendOpen({ relPath: "../escape.md" }, ${JSON.stringify(baseUrl)})`);
+  assert.equal(openBad.data.ok, false);
+  assert.equal(openBad.data.reason, "invalid");
+  const openExcl = await ev(`window.__sendOpen({ relPath: "pi-web-conversations/Secret.md" }, ${JSON.stringify(baseUrl)})`);
+  assert.equal(openExcl.data.ok, false);
+  assert.equal(openExcl.data.reason, "outside-vault");
+  console.log("PASS  cross-frame postMessage bridge (ready, open ok, 404, invalid, excluded)");
 
   assert.deepEqual(external, [], `unexpected external requests: ${external}`);
   assert.deepEqual(exceptions, [], `JS exceptions: ${exceptions}`);

@@ -46,6 +46,25 @@ Environment variables (optional): `NOTES_HOST` (`127.0.0.1`), `NOTES_PORT` (`301
 - Rejects path traversal, null bytes, backslashes, excluded directories, and symlinks escaping `~/Notes`.
 - If you enable `PI_WEB_PASSWORD` on `pi-web`, add matching auth in front of `/notes/` as well.
 
+## Design invariant (single owner)
+
+Each component owns the one thing it actually knows — never duplicate or re-derive via heuristics what an authoritative layer already has:
+
+- **`~/Dropbox/Code/lute`** owns Markdown parsing and Markdown-to-DOM line numbers (opt-in `SetHashtag`, `SetDate`, `SetSourceLine`). `pi-web-notes` never text-matches DOM blocks or runs a second Markdown parser to guess line numbers.
+- **`pi-web-notes`** owns vault boundaries (`vaultRoot`, `excluded`, `noteExtensions`, `parentOrigins`) and exposes them via `GET /api/config` (with CORS restricted to `frameAncestors`).
+- **`pi-web-improvement`'s `notes-drawer`** is only a thin router from `pi-web` links into `pi-web-notes` — it loads config from `/api/config`, never duplicates vault rules, and never reads React internals.
+
+## Opening notes by URL or bridge
+
+- **URL boot (standalone, popout `↗`, `⌘`-click new tab, first drawer open):** `/?note=<relPath>&lines=<start>[-<end>]` (also accepts `L13` / `L13-L16`).
+- **Live iframe bridge (`postMessage`):**
+  - Iframe → parent after boot: `{ type: "pi-notes:ready", vaultRoot }`
+  - Parent → iframe: `{ type: "pi-notes:open", requestId, relPath | absPath, lines? }` (origin must match `parentOrigins` / own origin)
+  - Iframe → parent reply: `{ type: "pi-notes:open-result", requestId, ok, relPath, status, highlighted?, clamped?, error? }`
+- **Line-range highlighting:** IR and Rich modes use Lute's AST-derived `data-line-start` / `data-line-end` (selecting the minimal covering set of DOM nodes so parent lines aren't dropped and nested items aren't double-highlighted); SV mode uses exact `<textarea>` offsets. `data-line-*` are ignored on HTML→Markdown save, so jumping never creates git diffs.
+- **Same note already open:** clean + exact line map jumps directly; clean + edited earlier re-renders from `baseContent` first; dirty preserves unsaved edits (with a toast in IR/Rich, exact jump in SV).
+- **Missing note (404):** never resurrects a deleted note from offline cache; clears the stale editor/title and displays `Not found: <displayPath>` in the banner.
+
 ## Notes on Vditor 4.0.1
 
 - Merely opening a note never triggers a save (`dirty` tracks real `input` events after `setValue`), so browsing causes zero `notes-git-sync` diff.

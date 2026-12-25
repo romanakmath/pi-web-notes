@@ -73,17 +73,21 @@ export function loadConfig(overrides = {}) {
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
+  const frameAncestors = overrides.frameAncestors ?? [
+    "'self'",
+    "http://127.0.0.1:30141",
+    "http://localhost:30141",
+    ...envHosts.map((h) => `https://${h}`),
+  ];
+  const parentOrigins = [...new Set(frameAncestors.filter((o) => o !== "'self'"))];
+
   return {
     host: overrides.host ?? process.env.NOTES_HOST ?? "127.0.0.1",
     port: Number(overrides.port ?? process.env.NOTES_PORT ?? 30142),
     vaultRoot: resolve(overrides.vaultRoot ?? process.env.NOTES_VAULT ?? `${homedir()}/Notes`),
     allowedHosts: new Set(["127.0.0.1", "localhost", "::1", ...envHosts, ...(overrides.allowedHosts ?? [])]),
-    frameAncestors: overrides.frameAncestors ?? [
-      "'self'",
-      "http://127.0.0.1:30141",
-      "http://localhost:30141",
-      ...envHosts.map((h) => `https://${h}`),
-    ],
+    frameAncestors,
+    parentOrigins,
     vditorVersion: readVditorVersion(),
     luteVersion: readCustomLuteVersion(),
     watchVault: overrides.watchVault ?? true,

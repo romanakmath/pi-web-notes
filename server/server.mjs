@@ -7,6 +7,7 @@ import {
   CUSTOM_LUTE_FILE,
   VDITOR_ALLOW_PREFIXES,
   ALWAYS_EXCLUDED_NAMES,
+  NOTE_EXTENSIONS,
   loadConfig,
 } from "./config.mjs";
 import { createVault, VaultError } from "./vault.mjs";
@@ -133,11 +134,22 @@ export function createNotesServer(overrides = {}) {
     }
   }
 
+  const parentOriginSet = new Set(config.parentOrigins || config.frameAncestors.filter((o) => o !== "'self'"));
+
   function securityHeaders() {
     const fa = config.frameAncestors.join(" ");
     return {
       "X-Content-Type-Options": "nosniff",
       "Content-Security-Policy": `frame-ancestors ${fa}`,
+    };
+  }
+
+  function configCorsHeaders(req) {
+    const origin = req.headers.origin;
+    if (!origin || !parentOriginSet.has(origin)) return {};
+    return {
+      "Access-Control-Allow-Origin": origin,
+      Vary: "Origin",
     };
   }
 
@@ -268,6 +280,8 @@ export function createNotesServer(overrides = {}) {
             luteVersion: config.luteVersion,
             excluded: [...ALWAYS_EXCLUDED_NAMES],
             toggleHidden: ["Trash", "@Trash", ".miaoyan-conflicts"],
+            noteExtensions: [...NOTE_EXTENSIONS],
+            parentOrigins: [...parentOriginSet],
             inquiry: {
               triggerTag: config.inquiryTriggerTag,
               piWebUrl: config.piWebUrl,
@@ -280,7 +294,7 @@ export function createNotesServer(overrides = {}) {
               })),
             },
           },
-          sec,
+          { ...sec, ...configCorsHeaders(req) },
         );
       }
 

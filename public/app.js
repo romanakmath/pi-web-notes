@@ -10,6 +10,14 @@ import {
   scanInquiries,
 } from "./inquiry.js";
 import { ARCHIVE_TITLE, findTasks, taskTextMatches } from "./tasks.js";
+import {
+  allowedParentOrigins,
+  formatLineRange,
+  lineRangeToOffsets,
+  normalizeOpenRequest,
+  parseLineRange,
+  selectInnermostLineMatches,
+} from "./bridge.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -61,6 +69,7 @@ const state = {
   sendingInquiry: false,
   archivingTasks: false,
   loadingNote: false,
+  lineMapExact: false,
   mode: localStorage.getItem("pwn:mode") || "ir",
   outlineOpen: false,
   theme: localStorage.getItem("pwn:theme") || "auto",
@@ -69,6 +78,8 @@ const state = {
   saveTimer: null,
   searchTimer: null,
   toastTimer: null,
+  highlightTimer: null,
+  bootPromise: null,
   vditor: null,
   vditorReady: false,
   imgObserver: null,
@@ -295,11 +306,14 @@ function buildVditor(mode) {
       },
       input() {
         if (state.loadingNote || !state.activeNote) return;
+        state.lineMapExact = false;
+        clearLineHighlight();
         markDirty();
       },
       after() {
         v.vditor?.lute?.SetHashtag?.(true);
         v.vditor?.lute?.SetDate?.(true);
+        v.vditor?.lute?.SetSourceLine?.(true);
         state.vditor = v;
         state.vditorReady = true;
         installImageObserver();
@@ -326,7 +340,9 @@ function applyOutlineVisibility() {
 
 async function switchMode(mode) {
   if (mode === state.mode) return;
-  const currentContent = state.vditorReady && state.activeNote ? state.vditor.getValue() : null;
+  const currentContent = state.vditorReady && state.activeNote
+    ? (state.dirty ? state.vditor.getValue() : state.activeNote.baseContent)
+    : null;
   state.mode = mode;
   localStorage.setItem("pwn:mode", mode);
   for (const btn of document.querySelectorAll(".mode-btn")) {
@@ -334,8 +350,10 @@ async function switchMode(mode) {
   }
   await buildVditor(mode);
   if (state.activeNote && currentContent !== null) {
+    const keepExact = !state.dirty;
     state.loadingNote = true;
     state.vditor.setValue(currentContent, true);
+    state.lineMapExact = keepExact;
     requestAnimationFrame(() => {
       rewritePreviewImages();
       state.loadingNote = false;
@@ -456,11 +474,150 @@ function renderNoteList() {
 
 // ---------------- open / save / conflict ----------------
 
-async function openNote(path, { forceReload = false } = {}) {
+function clearLineHighlight() {
+  clearTimeout(state.highlightTimer);
+  state.highlightTimer = null;
+  for (const el of document.querySelectorAll("#editor .pwn-line-highlight")) {
+    el.classList.remove("pwn-line-highlight");
+  }
+}
+
+function updateUrlForNote(relPath, lines = null) {
+  try {
+    const url = new URL(location.href);
+    url.searchParams.set("note", relPath);
+    const lineParam = formatLineRange(lines);
+    if (lineParam) url.searchParams.set("lines", lineParam);
+    else url.searchParams.delete("lines");
+    history.replaceState(null, "", url.pathname + url.search);
+  } catch {
+    // ignore history errors in restricted contexts
+  }
+}
+
+/**
+ * Jumps to and briefly highlights a 1-based inclusive line range.
+ * In IR/Rich mode this uses Lute's AST-derived `data-line-start` /
+ * `data-line-end` attributes; in SV mode it uses exact textarea offsets.
+ */
+function jumpToLines(rawLines) {
+  const range = parseLineRange(rawLines);
+  if (!range || !state.vditorReady || !state.activeNote) return { jumped: false, highlighted: 0 };
+  clearLineHighlight();
+
+  if (state.mode === "sv") {
+    const sv = document.querySelector("textarea.vditor-sv");
+    if (!sv) return { jumped: false, highlighted: 0 };
+    const offsets = lineRangeToOffsets(sv.value, range);
+    if (!offsets) return { jumped: false, highlighted: 0 };
+    sv.focus();
+    sv.setSelectionRange(offsets.endOffset, offsets.endOffset);
+    sv.setSelectionRange(offsets.startOffset, offsets.endOffset);
+    if (offsets.clamped) {
+      showToast(`Line ${range.start} is past end of note (${offsets.totalLines} lines)`);
+    }
+    return { jumped: true, highlighted: 1, clamped: offsets.clamped, startLine: offsets.startLine, endLine: offsets.endLine };
+  }
+
+  const selector = state.mode === "wysiwyg" ? ".vditor-wysiwyg pre.vditor-reset" : ".vditor-ir pre.vditor-reset";
+  const resetRoot = document.querySelector(`#editor ${selector}`);
+  if (!resetRoot) return { jumped: false, highlighted: 0 };
+
+  const elsWithLines = [...resetRoot.querySelectorAll("[data-line-start][data-line-end]")];
+  if (!elsWithLines.length) return { jumped: false, highlighted: 0 };
+
+  const elToIndex = new Map();
+  let maxLine = 0;
+  for (let i = 0; i < elsWithLines.length; i++) {
+    elToIndex.set(elsWithLines[i], i);
+    const end = Number(elsWithLines[i].dataset.lineEnd) || Number(elsWithLines[i].dataset.lineStart) || 0;
+    if (end > maxLine) maxLine = end;
+  }
+
+  const nodes = elsWithLines.map((el, index) => {
+    const parentEl = el.parentElement?.closest("[data-line-start][data-line-end]") || null;
+    return {
+      index,
+      parentIndex: parentEl && elToIndex.has(parentEl) ? elToIndex.get(parentEl) : -1,
+      start: Number(el.dataset.lineStart),
+      end: Number(el.dataset.lineEnd),
+    };
+  });
+
+  const clamped = maxLine > 0 && range.start > maxLine;
+  const effectiveRange = clamped ? { start: maxLine, end: maxLine } : range;
+  const matchedIndices = selectInnermostLineMatches(nodes, effectiveRange);
+  if (!matchedIndices.length) return { jumped: false, highlighted: 0, clamped };
+
+  const matchedEls = matchedIndices.map((idx) => elsWithLines[idx]);
+  for (const el of matchedEls) el.classList.add("pwn-line-highlight");
+  matchedEls[0].scrollIntoView({ block: "center", behavior: "auto" });
+  state.highlightTimer = setTimeout(clearLineHighlight, 3500);
+
+  if (clamped) {
+    showToast(`Line ${range.start} is past end of note (${maxLine} lines)`);
+  }
+  return { jumped: true, highlighted: matchedEls.length, clamped };
+}
+
+function waitNextFrame() {
+  return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+}
+
+function showMissingNoteState(path, err) {
+  const display = path.normalize("NFC");
+  const base = display.split("/").pop() || display;
+  clearLineHighlight();
+  state.activeNote = null;
+  state.dirty = false;
+  state.lineMapExact = false;
+  clearTimeout(state.saveTimer);
+  els.editorWrap.hidden = true;
+  els.emptyState.hidden = false;
+  els.noteTitle.textContent = base;
+  els.noteTitle.title = display;
+  if (err?.status === 404) {
+    setStatus("Not found", "error");
+    showBanner(`Not found: ${display}`);
+  } else {
+    setStatus("Error", "error");
+    showBanner(`Could not open note: ${err?.message || "unknown error"}`);
+  }
+  renderNoteList();
+}
+
+async function openNote(path, { forceReload = false, lines = null } = {}) {
+  const parsedLines = parseLineRange(lines);
   if (!forceReload && state.dirty && state.activeNote && state.activeNote.path !== path) {
     await saveCurrentNote();
   }
   clearBanner();
+
+  if (!forceReload && state.activeNote && state.activeNote.path === path) {
+    els.emptyState.hidden = true;
+    els.editorWrap.hidden = false;
+    updateUrlForNote(path, parsedLines);
+    if (!parsedLines || !state.activeNote.editable) {
+      return { ok: true, relPath: path, status: 200, highlighted: 0 };
+    }
+    if (state.dirty && state.mode !== "sv") {
+      showToast("Unsaved edits — line position may differ", { duration: 3500 });
+      return { ok: true, relPath: path, status: 200, highlighted: 0, dirtyWarning: true };
+    }
+    if (!state.lineMapExact && state.mode !== "sv") {
+      state.loadingNote = true;
+      state.vditor.setValue(state.activeNote.baseContent, true);
+      state.lineMapExact = true;
+      await waitNextFrame();
+      rewritePreviewImages();
+      state.loadingNote = false;
+    } else {
+      await waitNextFrame();
+    }
+    const jump = jumpToLines(parsedLines);
+    return { ok: true, relPath: path, status: 200, highlighted: jump.highlighted, clamped: !!jump.clamped };
+  }
+
   els.emptyState.hidden = true;
   els.editorWrap.hidden = false;
   if (!state.vditorReady) await buildVditor(state.mode);
@@ -470,21 +627,22 @@ async function openNote(path, { forceReload = false } = {}) {
     note = await api.readNote(path);
     await offline?.putCachedNote(note);
   } catch (err) {
-    const cached = await offline?.getCachedNote(path);
+    const cached = err?.status === 404 ? null : await offline?.getCachedNote(path);
     if (cached) {
       note = { ...cached, editable: true, absPath: cached.path, eol: "lf" };
       setStatus("Offline", "offline");
       showToast("Loaded from offline cache");
     } else {
-      setStatus("Error", "error");
-      showBanner(`Could not open note: ${err.message}`);
-      return;
+      showMissingNoteState(path, err);
+      return { ok: false, relPath: path, status: err?.status || 0, error: err?.message || "not found" };
     }
   }
 
   state.loadingNote = true;
   state.dirty = false;
+  state.lineMapExact = false;
   clearTimeout(state.saveTimer);
+  clearLineHighlight();
   state.activeNote = {
     path: note.path,
     absPath: note.absPath || note.path,
@@ -506,22 +664,36 @@ async function openNote(path, { forceReload = false } = {}) {
   } else {
     state.vditor.enable();
     state.vditor.setValue(note.content, true);
+    state.lineMapExact = true;
     if (els.statusPill.dataset.state !== "offline") setStatus("Saved", "saved");
   }
 
-  requestAnimationFrame(() => {
-    rewritePreviewImages();
-    setTimeout(() => {
-      rewritePreviewImages();
-      state.loadingNote = false;
-    }, 80);
-  });
-
   localStorage.setItem("pwn:lastNote", note.path);
+  updateUrlForNote(note.path, parsedLines);
   renderNoteList();
   if (isEmbedded()) {
     window.parent.postMessage({ type: "pi-notes:active-note", path: state.activeNote.absPath, relPath: state.activeNote.path }, parentOrigin());
   }
+
+  let jump = { highlighted: 0, clamped: false };
+  if (parsedLines && state.activeNote.editable) {
+    await waitNextFrame();
+    rewritePreviewImages();
+    jump = jumpToLines(parsedLines);
+    setTimeout(() => {
+      rewritePreviewImages();
+      state.loadingNote = false;
+    }, 80);
+  } else {
+    requestAnimationFrame(() => {
+      rewritePreviewImages();
+      setTimeout(() => {
+        rewritePreviewImages();
+        state.loadingNote = false;
+      }, 80);
+    });
+  }
+  return { ok: true, relPath: note.path, status: 200, highlighted: jump.highlighted, clamped: !!jump.clamped };
 }
 
 function markDirty() {
@@ -1421,6 +1593,38 @@ function wireEvents() {
     }
   });
 
+  window.addEventListener("message", async (e) => {
+    if (!isEmbedded() || e.source !== window.parent) return;
+    const msg = e.data;
+    if (!msg || typeof msg !== "object" || msg.type !== "pi-notes:open") return;
+    if (state.bootPromise) await state.bootPromise;
+    if (!allowedParentOrigins(state.config, location.origin).has(e.origin)) return;
+
+    const norm = normalizeOpenRequest(msg, state.config);
+    if (!norm.ok) {
+      window.parent.postMessage(
+        {
+          type: "pi-notes:open-result",
+          requestId: msg.requestId ?? null,
+          ok: false,
+          reason: norm.reason,
+          error: norm.error,
+        },
+        e.origin,
+      );
+      return;
+    }
+    const result = await openNote(norm.relPath, { lines: norm.lines });
+    window.parent.postMessage(
+      {
+        type: "pi-notes:open-result",
+        requestId: msg.requestId ?? null,
+        ...result,
+      },
+      e.origin,
+    );
+  });
+
   window.addEventListener("resize", applyOutlineVisibility);
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
   window.addEventListener("focus", () => {
@@ -1469,15 +1673,17 @@ async function boot() {
   connectWatch();
 
   const last = localStorage.getItem("pwn:lastNote");
-  const paramNote = new URLSearchParams(location.search).get("note");
+  const params = new URLSearchParams(location.search);
+  const paramNote = params.get("note");
+  const paramLines = parseLineRange(params.get("lines"));
   const initial = paramNote || last || null;
-  if (initial) openNote(initial);
 
   // Expose minimal handle for read-only verification scripts.
   window.__piWebNotes = {
     getState: () => ({
       activePath: state.activeNote?.path || null,
       dirty: state.dirty,
+      lineMapExact: state.lineMapExact,
       mode: state.mode,
       vditorReady: state.vditorReady,
       noteCount: state.notes.length,
@@ -1485,6 +1691,7 @@ async function boot() {
     }),
     getValue: () => (state.vditorReady ? state.vditor.getValue() : ""),
     openNote,
+    jumpToLines,
     saveCurrentNote,
     getCursorHeading,
     sendInquiryAtCursor,
@@ -1492,6 +1699,11 @@ async function boot() {
     getCursorTask,
     archiveDoneTasks,
   };
+
+  if (initial) await openNote(initial, { lines: paramNote ? paramLines : null });
+  if (isEmbedded()) {
+    window.parent.postMessage({ type: "pi-notes:ready", vaultRoot: state.config?.vaultRoot || null }, parentOrigin());
+  }
 }
 
-boot();
+state.bootPromise = boot();
