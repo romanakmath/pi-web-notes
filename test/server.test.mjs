@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createNotesServer } from "../server/server.mjs";
@@ -408,6 +408,185 @@ test("follow-up #<session_id> and POST /api/inquiry/send-all handle mixed notes 
   } finally {
     await app.close();
     await new Promise((r) => mockPiWeb.close(r));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("POST /api/tasks/archive moves completed tasks into a sibling 'Archived tasks.md', archive-first", async () => {
+  const dir = makeVault();
+  mkdirSync(join(dir, "10 - Projects"), { recursive: true });
+  const noteRel = "10 - Projects/2025 Tasks.md";
+  const noteAbs = join(dir, noteRel);
+  const archiveRel = "10 - Projects/Archived tasks.md";
+  const archiveAbs = join(dir, archiveRel);
+  const note = [
+    "# 2025 Tasks",
+    "",
+    "## Shop",
+    "",
+    "* [ ]  open one",
+    "* [X]  done with image",
+    "  ![image](i/x.png)",
+    "* [X] ",
+    "  | a | b |",
+    "  | - | - |",
+    "  | 1 | 2 |",
+    "",
+    "## Later",
+    "",
+    "* [x] dash lower",
+    "* plain bullet",
+    "",
+    "```",
+    "* [x] not a task in code",
+    "```",
+    "",
+    "After.",
+    "",
+  ].join("\n");
+  writeFileSync(noteAbs, note, "utf8");
+  const app = createNotesServer({ port: 0, vaultRoot: dir });
+  const { port } = await app.listen();
+  const base = `http://127.0.0.1:${port}`;
+  const post = (body) =>
+    fetch(`${base}/api/tasks/archive`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  const read = async (rel) => (await fetch(`${base}/api/note?path=${encodeURIComponent(rel)}`)).json();
+
+  try {
+    const loaded = await read(noteRel);
+    assert.equal(loaded.editable, true);
+
+    // Validation: stale sha -> 409 with the server copy; bad line -> 400; nothing is written.
+    const stale = await post({ path: noteRel, baseSha256: "0".repeat(64), all: true });
+    assert.equal(stale.status, 409);
+    assert.match((await stale.json()).error, /conflict/);
+    const badLine = await post({ path: noteRel, baseSha256: loaded.sha256, line: 999 });
+    assert.equal(badLine.status, 400);
+    assert.match((await badLine.json()).error, /not on a task/);
+    const openTask = await post({ path: noteRel, baseSha256: loaded.sha256, line: 4 });
+    assert.equal(openTask.status, 400);
+    assert.match((await openTask.json()).error, /not completed/);
+    const noLine = await post({ path: noteRel, baseSha256: loaded.sha256 });
+    assert.equal(noLine.status, 400);
+    assert.equal(existsSync(archiveAbs), false, "failed requests must not create the archive");
+    assert.equal(readFileSync(noteAbs, "utf8"), note, "failed requests must not touch the note");
+
+    // Cursor mode: caret on the image continuation line (6) resolves to "done with image" (5) and
+    // the sub-block travels with it. The archive file is created next to the note.
+    const single = await post({ path: noteRel, baseSha256: loaded.sha256, line: 6 });
+    assert.equal(single.status, 200);
+    const s = await single.json();
+    assert.equal(s.archived, 1);
+    assert.equal(s.archivePath, archiveRel);
+    assert.equal(s.archiveCreated, true);
+    assert.equal(s.archivePreviousContent, null);
+    assert.equal(s.previousContent, note);
+    const noteAfter1 = readFileSync(noteAbs, "utf8");
+    assert.equal(noteAfter1, s.updatedContent);
+    assert.ok(!noteAfter1.includes("done with image"));
+    assert.ok(noteAfter1.includes("* [ ]  open one\n* [X] \n  | a | b |"), "sibling tasks must stay in place");
+    assert.equal(
+      readFileSync(archiveAbs, "utf8"),
+      "# Archived tasks\n\n* [X]  done with image\n  ![image](i/x.png)\n",
+    );
+    assert.equal(s.archiveContent, readFileSync(archiveAbs, "utf8"));
+
+    // All mode: the remaining completed tasks (table task, dash task) move; open/plain/code stay.
+    const loaded2 = await read(noteRel);
+    assert.equal(loaded2.sha256, s.sha256);
+    const all = await post({ path: noteRel, baseSha256: loaded2.sha256, all: true });
+    assert.equal(all.status, 200);
+    const a = await all.json();
+    assert.equal(a.archived, 2);
+    assert.equal(a.archiveCreated, false);
+    assert.equal(a.archiveSha256.length, 64);
+    const noteAfter2 = readFileSync(noteAbs, "utf8");
+    assert.ok(!noteAfter2.includes("| a | b |"));
+    assert.ok(!noteAfter2.includes("dash lower"));
+    for (const keep of ["open one", "plain bullet", "not a task in code", "After.", "## Later"]) {
+      assert.ok(noteAfter2.includes(keep), `lost: ${keep}`);
+    }
+    const archive2 = readFileSync(archiveAbs, "utf8");
+    assert.equal(
+      archive2,
+      [
+        "# Archived tasks",
+        "",
+        "* [X]  done with image",
+        "  ![image](i/x.png)",
+        "",
+        "* [X] ",
+        "  | a | b |",
+        "  | - | - |",
+        "  | 1 | 2 |",
+        "* [x] dash lower",
+        "",
+      ].join("\n"),
+    );
+
+    // Nothing left to archive -> ok with archived 0 and unchanged note.
+    const loaded3 = await read(noteRel);
+    const none = await post({ path: noteRel, baseSha256: loaded3.sha256, all: true });
+    assert.equal(none.status, 200);
+    const n = await none.json();
+    assert.equal(n.archived, 0);
+    assert.equal(n.updatedContent, loaded3.content);
+    assert.equal(readFileSync(noteAbs, "utf8"), noteAfter2);
+
+    // The archive itself is a normal note: archiving from it is refused, and it is listed.
+    const archiveNote = await read(archiveRel);
+    assert.equal(archiveNote.editable, true);
+    const selfRef = await post({ path: archiveRel, baseSha256: archiveNote.sha256, all: true });
+    assert.equal(selfRef.status, 400);
+    assert.match((await selfRef.json()).error, /already the task archive/);
+
+    // A stale archive sha (archive edited concurrently) aborts before the note is modified.
+    writeFileSync(join(dir, "World-perspectives/Org.md"), "# Org\n\n* [X] a\n* [ ] b\n", "utf8");
+    writeFileSync(join(dir, "World-perspectives/Archived tasks.md"), "# Archived tasks\n\n* [X] old\n", "utf8");
+    const org = await read("World-perspectives/Org.md");
+    const orgNoteBefore = readFileSync(join(dir, "World-perspectives/Org.md"), "utf8");
+    writeFileSync(join(dir, "World-perspectives/Archived tasks.md"), "# Archived tasks\n\n* [X] old\n* [X] newer\n", "utf8");
+    // A stale note sha is rejected before the archive is touched (no partial two-file write).
+    const stale2 = await post({ path: "World-perspectives/Org.md", baseSha256: "f".repeat(64), all: true });
+    assert.equal(stale2.status, 409);
+    assert.equal(readFileSync(join(dir, "World-perspectives/Org.md"), "utf8"), orgNoteBefore);
+    assert.equal(readFileSync(join(dir, "World-perspectives/Archived tasks.md"), "utf8"), "# Archived tasks\n\n* [X] old\n* [X] newer\n");
+    // Now with the right sha the existing archive is appended to (not overwritten).
+    const ok = await post({ path: "World-perspectives/Org.md", baseSha256: org.sha256, all: true });
+    assert.equal(ok.status, 200);
+    const okData = await ok.json();
+    assert.equal(okData.archivePreviousContent, "# Archived tasks\n\n* [X] old\n* [X] newer\n");
+    assert.equal(
+      readFileSync(join(dir, "World-perspectives/Archived tasks.md"), "utf8"),
+      "# Archived tasks\n\n* [X] old\n* [X] newer\n\n* [X] a\n",
+    );
+    assert.equal(readFileSync(join(dir, "World-perspectives/Org.md"), "utf8"), "# Org\n\n* [ ] b\n");
+
+    // Undo round-trip through the regular CAS API restores both files exactly.
+    const undoNote = await fetch(`${base}/api/note`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "World-perspectives/Org.md", content: okData.previousContent, baseSha256: okData.sha256 }),
+    });
+    assert.equal(undoNote.status, 200);
+    const undoArchive = await fetch(`${base}/api/note`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "World-perspectives/Archived tasks.md", content: okData.archivePreviousContent, baseSha256: okData.archiveSha256 }),
+    });
+    assert.equal(undoArchive.status, 200);
+    assert.equal(readFileSync(join(dir, "World-perspectives/Org.md"), "utf8"), "# Org\n\n* [X] a\n* [ ] b\n");
+    assert.equal(readFileSync(join(dir, "World-perspectives/Archived tasks.md"), "utf8"), "# Archived tasks\n\n* [X] old\n* [X] newer\n");
+
+    // Origin/JSON enforcement applies like every other mutating route.
+    const wrongType = await fetch(`${base}/api/tasks/archive`, { method: "POST", body: "x" });
+    assert.equal(wrongType.status, 415);
+  } finally {
+    await app.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

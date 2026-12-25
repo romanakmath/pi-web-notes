@@ -9,6 +9,7 @@ import {
   parseInquiryAt,
   scanInquiries,
 } from "./inquiry.js";
+import { ARCHIVE_TITLE, findTasks, taskTextMatches } from "./tasks.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -58,6 +59,7 @@ const state = {
   saving: false,
   savePromise: null,
   sendingInquiry: false,
+  archivingTasks: false,
   loadingNote: false,
   mode: localStorage.getItem("pwn:mode") || "ir",
   outlineOpen: false,
@@ -1031,6 +1033,183 @@ async function sendAllInquiries() {
   }
 }
 
+// ---------------- completed-task archive (⌥A / ⌥⇧A) ----------------
+
+function taskItemDomText(li) {
+  const clone = li.cloneNode(true);
+  for (const n of clone.querySelectorAll("ul, ol, table, img, input, pre, svg, .vditor-ir__preview, .vditor-ir__marker, .vditor-wysiwyg__preview")) {
+    n.remove();
+  }
+  return clone.textContent || "";
+}
+
+/**
+ * The task item an element belongs to. Vditor/Lute render every task as an `li`
+ * whose checkbox input sits directly in the li (tight lists) or inside a <p>
+ * wrapper (loose lists). The `vditor-task` class is NOT reliable (an empty "[X]"
+ * followed by a table loses it), so the input is the marker.
+ */
+function taskItemOf(el) {
+  const li = el?.closest?.("li") || null;
+  if (!li) return null;
+  const host = li.firstElementChild?.tagName === "P" ? li.firstElementChild : li;
+  return host.querySelector(":scope > input[type=checkbox]") ? li : null;
+}
+
+/** Innermost task block containing a 0-based line, or null. */
+function taskAtLine(tasks, lineIdx) {
+  let hit = null;
+  for (const t of tasks) {
+    if (t.startLine <= lineIdx && lineIdx < t.endLine) hit = t;
+  }
+  return hit;
+}
+
+/**
+ * Resolves the task under the caret to a Markdown line in the current note.
+ * Vditor renders every task item in document order, so the n-th task item is
+ * the n-th task line; the item's rendered text must also match that line before
+ * anything is moved. Returns { line, task }, { error }, or null.
+ */
+function getCursorTask() {
+  if (!state.vditorReady || !state.activeNote) return null;
+  const tasks = findTasks(state.vditor.getValue());
+
+  if (state.mode === "sv") {
+    const sv = document.querySelector("textarea.vditor-sv");
+    if (!sv) return null;
+    const source = sv.value.replace(/\r\n/g, "\n");
+    const pos = Math.max(0, Math.min(sv.selectionStart ?? 0, source.length));
+    const hit = taskAtLine(tasks, source.slice(0, pos).split("\n").length - 1);
+    if (!hit) return { error: "Cursor is not on a task" };
+    if (hit.state !== "done") return { error: "Task is not completed yet" };
+    return { line: hit.startLine, task: hit };
+  }
+
+  const editorRoot = document.getElementById("editor");
+  const selector = state.mode === "wysiwyg" ? ".vditor-wysiwyg pre.vditor-reset" : ".vditor-ir pre.vditor-reset";
+  const resetRoot = editorRoot?.querySelector(selector);
+  if (!resetRoot) return null;
+
+  let li = null;
+  // A just-ticked checkbox keeps focus on its input: the clearest signal of which task is meant,
+  // even if the browser left the caret somewhere else.
+  const active = document.activeElement;
+  if (active && active.tagName === "INPUT" && resetRoot.contains(active)) li = taskItemOf(active);
+  const sel = window.getSelection();
+  const range = !li && sel && sel.rangeCount > 0 && resetRoot.contains(sel.getRangeAt(0).startContainer) ? sel.getRangeAt(0) : null;
+  if (range) {
+    let node = range.startContainer.nodeType === Node.ELEMENT_NODE ? range.startContainer : range.startContainer.parentElement;
+    li = taskItemOf(node);
+    if (!li && node === resetRoot) {
+      // Caret between top-level blocks: take the task item at the end of the block before it.
+      const child = resetRoot.childNodes[Math.max(0, range.startOffset - 1)];
+      if (child?.nodeType === Node.ELEMENT_NODE) li = [...child.querySelectorAll("li")].map(taskItemOf).pop() || null;
+    }
+  }
+  // Vditor's last known caret (after a toolbar click moved focus out of the editor).
+  if (!li) {
+    const saved = state.vditor?.vditor?.[state.mode]?.range;
+    if (saved && resetRoot.contains(saved.startContainer)) {
+      const node = saved.startContainer.nodeType === Node.ELEMENT_NODE ? saved.startContainer : saved.startContainer.parentElement;
+      li = taskItemOf(node);
+    }
+  }
+  if (!li || isInsideNestedBlock(li, resetRoot)) return { error: "Cursor is not on a task — click into the completed task" };
+
+  // The editor root is itself a <pre>; only blockquotes/code *inside* it are excluded (Lute never
+  // parses their content into tasks the Markdown finder would also see).
+  const items = [...resetRoot.querySelectorAll("li")].map(taskItemOf).filter((el) => el && !isInsideNestedBlock(el, resetRoot));
+  const task = tasks[items.indexOf(li)];
+  if (!task) return { error: "Could not locate the task in the note" };
+  if (!taskTextMatches(task.text, taskItemDomText(li))) {
+    return { error: "Could not match the task under the cursor — use ⋯ → Archive all done tasks" };
+  }
+  if (task.state !== "done") return { error: "Task is not completed yet" };
+  return { line: task.startLine, task };
+}
+
+async function archiveDoneTasks({ all = false } = {}) {
+  if (!state.activeNote || !state.vditorReady) {
+    showToast("Open a note first");
+    return false;
+  }
+  if (!state.activeNote.editable) {
+    showToast("Note is read-only");
+    return false;
+  }
+  if (state.archivingTasks) return false;
+
+  let line = null;
+  if (!all) {
+    const cursor = getCursorTask();
+    if (!cursor || cursor.error) {
+      showToast(cursor?.error || "Click into the completed task first", { duration: 4000 });
+      return false;
+    }
+    line = cursor.line;
+  }
+
+  const target = state.activeNote;
+  state.archivingTasks = true;
+  setStatus("Archiving…", "idle");
+  try {
+    const savedOk = await saveCurrentNote();
+    if (!savedOk || state.activeNote?.path !== target.path) {
+      if (els.statusPill.dataset.state === "idle") setStatus("Save failed", "error");
+      showToast("Could not save note before archiving", { duration: 4500 });
+      return false;
+    }
+
+    const res = await api.archiveTasks({ path: target.path, baseSha256: state.activeNote.sha256, all, line });
+    if (res.archived === 0) {
+      setStatus("Saved", "saved");
+      showToast(all ? "No completed tasks in this note" : "No completed task under the cursor");
+      return false;
+    }
+    replaceEditorContentClean(res.updatedContent, res.sha256);
+    refreshNotes();
+    const what = res.archived === 1 ? "Archived 1 task" : `Archived ${res.archived} tasks`;
+    showToast(`${what} → ${res.archivePath}`, {
+      duration: 8000,
+      actions: [
+        { label: "Open", onClick: () => openNote(res.archivePath) },
+        { label: "Undo", onClick: () => undoArchive(res) },
+      ],
+    });
+    return true;
+  } catch (err) {
+    if (err.status === 409) {
+      setStatus("Conflict", "conflict");
+      if (err.data?.file === "note" && typeof err.data.serverContent === "string") {
+        showConflictBanner(target, state.vditor.getValue(), err.data);
+      } else {
+        showToast(`Archive file changed on disk — retry: ${err.message}`, { duration: 5000 });
+      }
+    } else {
+      setStatus("Error", "error");
+      showToast(`Archive failed: ${err.message}`, { duration: 5000 });
+    }
+    return false;
+  } finally {
+    state.archivingTasks = false;
+  }
+}
+
+async function undoArchive(res) {
+  try {
+    // Note first: if the archive restore fails the tasks exist twice, never zero times.
+    const note = await api.saveNote(res.path, res.previousContent, res.sha256);
+    await api.saveNote(res.archivePath, res.archivePreviousContent ?? `${ARCHIVE_TITLE}\n\n`, res.archiveSha256);
+    if (state.activeNote?.path === res.path) replaceEditorContentClean(res.previousContent, note.sha256);
+    else if (state.activeNote?.path === res.archivePath) await openNote(res.archivePath, { forceReload: true });
+    refreshNotes();
+    showToast(`Restored ${res.archived} task${res.archived === 1 ? "" : "s"} to the note`);
+  } catch (err) {
+    showToast(`Undo failed: ${err.message}`, { duration: 5000 });
+  }
+}
+
 // ---------------- SSE watch ----------------
 
 function connectWatch() {
@@ -1042,7 +1221,7 @@ function connectWatch() {
     try { data = JSON.parse(ev.data); } catch { return; }
     const paths = data.paths || [];
     refreshNotes();
-    if (!state.activeNote || state.sendingInquiry) return;
+    if (!state.activeNote || state.sendingInquiry || state.archivingTasks) return;
     const activeNfc = state.activeNote.path.normalize("NFC");
     const hit = paths.some((p) => p === state.activeNote.path || p.normalize("NFC") === activeNfc);
     if (!hit) return;
@@ -1166,6 +1345,8 @@ function wireEvents() {
     const action = btn.dataset.action;
     if (action === "send-inquiry") sendInquiryAtCursor();
     else if (action === "send-all-inquiries") sendAllInquiries();
+    else if (action === "archive-task") archiveDoneTasks();
+    else if (action === "archive-all-tasks") archiveDoneTasks({ all: true });
     else if (action === "send-ref") sendToPi({ forceRef: true });
     else if (action === "copy-path") {
       if (!state.activeNote) return;
@@ -1188,6 +1369,22 @@ function wireEvents() {
   });
 
   window.addEventListener("keydown", (e) => {
+    // ⌥A archives every completed task in the note; ⌥⇧A only the completed task under the caret.
+    if (
+      !e.isComposing && e.altKey && !e.metaKey && !e.ctrlKey &&
+      (e.code === "KeyA" || e.key === "å" || e.key === "Å" || e.key.toLowerCase() === "a") &&
+      state.activeNote && state.vditorReady
+    ) {
+      const active = document.activeElement;
+      const editorRoot = document.getElementById("editor");
+      if (active && active !== document.body && !editorRoot?.contains(active) && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) {
+        return; // let ⌥A type "å" into the search box
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      archiveDoneTasks({ all: !e.shiftKey });
+      return;
+    }
     if (!e.isComposing && e.shiftKey && e.key === "Enter" && (e.metaKey !== e.ctrlKey)) {
       const editorRoot = document.getElementById("editor");
       if (state.activeNote && editorRoot && (editorRoot.contains(document.activeElement) || editorRoot.contains(window.getSelection()?.anchorNode || null))) {
@@ -1292,6 +1489,8 @@ async function boot() {
     getCursorHeading,
     sendInquiryAtCursor,
     sendAllInquiries,
+    getCursorTask,
+    archiveDoneTasks,
   };
 }
 

@@ -477,6 +477,207 @@ try {
   await sleep(800);
   assert.equal(readFileSync(join(vaultDir, "World-perspectives/Tags.md"), "utf8"), tagNote, "Tags.md mutated on open/mode switch");
 
+  // Completed-task archive: ⌥⇧A moves the task under the caret (with its sub-block) into a sibling
+  // "Archived tasks.md"; ⌥A moves every completed task. Real key events across IR, SV, WYSIWYG.
+  const tasksNote = [
+    "# Tasks",
+    "",
+    "* [ ]  open one",
+    "* [X]  done with image",
+    "  ![image](i/dot.png)",
+    "* [X] ",
+    "  | a | b |",
+    "  | - | - |",
+    "  | 1 | 2 |",
+    "* [x] tick me later",
+    "* [ ]  keep me",
+    "",
+    "## Deep",
+    "",
+    "* [X] parent done",
+    "  - [ ] child open",
+    "  - plain child",
+    "* [ ] sibling open",
+    "",
+    "```",
+    "* [x] code not task",
+    "```",
+    "",
+    "After.",
+    "",
+  ].join("\n");
+  const tasksRel = "World-perspectives/Tasks.md";
+  const archiveRel = "World-perspectives/Archived tasks.md";
+  writeFileSync(join(vaultDir, tasksRel), tasksNote, "utf8");
+  await ev(`window.__piWebNotes.openNote(${JSON.stringify(tasksRel)}, { forceReload: true })`);
+  await sleep(700);
+  const pressAltA = async (shift) => {
+    const t_modifiers = shift ? 9 : 1; // Alt(1) | Shift(8)
+    const t_key = shift ? "Å" : "å";
+    await cdp("Input.dispatchKeyEvent", { type: "keyDown", modifiers: t_modifiers, key: t_key, code: "KeyA", windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 0 });
+    await cdp("Input.dispatchKeyEvent", { type: "keyUp", modifiers: t_modifiers, key: t_key, code: "KeyA", windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 0 });
+  };
+  const caretIn = async (mode, needle) => ev(`(() => {
+    const t_root = document.querySelector(${JSON.stringify(mode === "wysiwyg" ? ".vditor-wysiwyg pre.vditor-reset" : ".vditor-ir pre.vditor-reset")});
+    const t_li = [...t_root.querySelectorAll('li')].filter(el => el.querySelector(':scope > input[type=checkbox], :scope > p > input[type=checkbox]')).find(el => el.textContent.includes(${JSON.stringify(needle)}));
+    if (!t_li) throw new Error('missing task t_li: ' + ${JSON.stringify(needle)});
+    t_root.focus();
+    const walker = document.createTreeWalker(t_li, NodeFilter.SHOW_TEXT);
+    let t; while ((t = walker.nextNode())) { if (t.textContent.includes(${JSON.stringify(needle)})) break; }
+    if (!t) throw new Error('missing text node');
+    const t_r = document.createRange();
+    t_r.setStart(t, 1); t_r.collapse(true);
+    const t_s = window.getSelection(); t_s.removeAllRanges(); t_s.addRange(t_r);
+    return { ok: true };
+  })()`);
+
+  // IR: caret on "done with image" (line 3) resolves and ⌥⇧A moves it plus its image line.
+  await caretIn("ir", "done with image");
+  const taskIrCursor = await ev("window.__piWebNotes.getCursorTask()");
+  assert.equal(taskIrCursor?.line, 3, `IR caret→line mismatch: ${JSON.stringify(taskIrCursor)}`);
+  assert.equal(taskIrCursor.task.state, "done");
+  await pressAltA(true);
+  await sleep(700);
+  let disk = readFileSync(join(vaultDir, tasksRel), "utf8");
+  assert.ok(!disk.includes("done with image") && !disk.includes("![image](i/dot.png)"), `⌥⇧A did not remove IR task: ${disk}`);
+  assert.ok(disk.includes("* [ ]  open one\n* [X] \n  | a | b |"), `IR siblings disturbed: ${disk}`);
+  assert.equal(readFileSync(join(vaultDir, archiveRel), "utf8"), "# Archived tasks\n\n* [X]  done with image\n  ![image](i/dot.png)\n");
+  assert.ok(!(await ev("window.__piWebNotes.getValue()")).includes("å"), "⌥⇧A leaked 'å' into the editor");
+  const t_irToast = await ev("document.getElementById('toast').textContent");
+  assert.ok(t_irToast.includes("Archived 1 task") && t_irToast.includes("Archived tasks.md"), `unexpected toast: ${t_irToast}`);
+  console.log("PASS  IR ⌥⇧A archives the task under the caret with its sub-block");
+
+  // IR: caret on an open task refuses with a hint and changes nothing.
+  await caretIn("ir", "open one");
+  const openCursor = await ev("window.__piWebNotes.getCursorTask()");
+  assert.equal(openCursor?.error, "Task is not completed yet");
+  await pressAltA(true);
+  await sleep(400);
+  assert.equal(readFileSync(join(vaultDir, tasksRel), "utf8"), disk, "⌥⇧A on an open task must not change the note");
+  const hintToast = await ev("document.getElementById('toast').textContent");
+  assert.ok(hintToast.includes("not completed"), `expected hint toast, got: ${hintToast}`);
+
+  // IR: the empty "[X]" followed by a table renders WITHOUT the vditor-task class; the caret in a
+  // table cell must still resolve to that task (and the index of later tasks must not shift).
+  await ev(`(() => {
+    const root = document.querySelector('.vditor-ir pre.vditor-reset');
+    const td = [...root.querySelectorAll('td')].find(el => el.textContent.trim() === '1');
+    if (!td) throw new Error('missing table cell');
+    root.focus();
+    const r = document.createRange(); r.selectNodeContents(td); r.collapse(true);
+    const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+  })()`);
+  const tableTaskCursor = await ev("window.__piWebNotes.getCursorTask()");
+  assert.equal(tableTaskCursor?.line ?? -1, 3, `class-less [X]+table item should resolve to line 3 (after the first removal): ${JSON.stringify(tableTaskCursor)}`);
+  assert.ok((await ev("document.querySelector('.vditor-ir pre.vditor-reset li:nth-child(2)').className")) === "", "fixture: the [X]+table item should lack the vditor-task class");
+  await caretIn("ir", "keep me");
+  const laterCursor = await ev("window.__piWebNotes.getCursorTask()");
+  // An open task resolves (and is refused as "not completed"); a shifted index would yield a text mismatch instead.
+  assert.equal(laterCursor?.error, "Task is not completed yet", `task after the class-less item must resolve without index shift: ${JSON.stringify(laterCursor)}`);
+  console.log("PASS  IR class-less [X]+table item does not shift later task indices");
+
+  // IR: just-ticked checkbox flow. After a real click Vditor leaves the checkbox checked with
+  // focus on the input; reproduce that end state (headless Chromium's synthetic clicks are
+  // reverted by Vditor's own pipeline), then press ⌥⇧A without clicking into the text.
+  const tickBox = await ev(`(() => {
+    const root = document.querySelector('.vditor-ir pre.vditor-reset');
+    const li = [...root.querySelectorAll('li')].find(el => el.querySelector(':scope > input[type=checkbox], :scope > p > input[type=checkbox]') && el.textContent.includes('tick me later'));
+    const input = li.querySelector('input[type=checkbox]');
+    input.checked = true;
+    input.setAttribute('checked', 'checked');
+    input.focus();
+    return { active: document.activeElement === input, val: window.__piWebNotes.getValue().split(String.fromCharCode(10)).filter(l => l.includes('tick'))[0] };
+  })()`);
+  assert.ok((await ev("window.__piWebNotes.getValue()")).includes("* [X]  tick me later"), "checkbox click did not tick the task");
+  const tickedCursor = await ev("window.__piWebNotes.getCursorTask()");
+  assert.equal(tickedCursor?.line ?? -1, 7, `caret after checkbox click should resolve to the ticked task: ${JSON.stringify(tickedCursor)} (click: ${JSON.stringify(tickBox)})`);
+  await pressAltA(true);
+  await sleep(700);
+  disk = readFileSync(join(vaultDir, tasksRel), "utf8");
+  assert.ok(!disk.includes("tick me later"), `⌥⇧A after ticking did not archive: ${disk}`);
+  assert.ok(readFileSync(join(vaultDir, archiveRel), "utf8").endsWith("\n\n* [X]  tick me later\n"), "second batch not appended");
+  console.log("PASS  IR tick-then-⌥⇧A flow");
+
+  // Undo restores both files exactly.
+  await ev("[...document.querySelectorAll('#toast .toast-action')].find(el => el.textContent === 'Undo')?.click()");
+  await sleep(600);
+  assert.ok(readFileSync(join(vaultDir, tasksRel), "utf8").includes("* [X]  tick me later"), "Undo did not restore the task");
+  assert.equal(readFileSync(join(vaultDir, archiveRel), "utf8"), "# Archived tasks\n\n* [X]  done with image\n  ![image](i/dot.png)\n");
+  assert.equal(await ev("document.getElementById('status-pill').textContent"), "Saved");
+  console.log("PASS  Undo restores note and archive");
+
+  // SV: caret on the table continuation line resolves to the owning task; ⌥⇧A works in the textarea too.
+  await ev("document.querySelector('.mode-btn[data-mode=\"sv\"]').click()");
+  await sleep(600);
+  await ev(`(() => {
+    const t_sv = document.querySelector('textarea.vditor-sv');
+    const t_idx = t_sv.value.indexOf('| 1 | 2 |');
+    t_sv.focus(); t_sv.setSelectionRange(t_idx + 2, t_idx + 2);
+  })()`);
+  const taskSvCursor = await ev("window.__piWebNotes.getCursorTask()");
+  assert.equal(taskSvCursor?.line, 3, `SV caret→line mismatch: ${JSON.stringify(taskSvCursor)}`);
+  await pressAltA(true);
+  await sleep(700);
+  disk = readFileSync(join(vaultDir, tasksRel), "utf8");
+  assert.ok(!disk.includes("| a | b |") && !disk.includes("| 1 | 2 |"), `SV ⌥⇧A did not remove table task: ${disk}`);
+  assert.ok(!(await ev("document.querySelector('textarea.vditor-sv').value")).includes("å"), "⌥⇧A leaked 'å' into SV textarea");
+  console.log("PASS  SV ⌥⇧A archives from a continuation line");
+
+  // WYSIWYG: caret inside the done parent; its nested children travel with it, the open sibling stays.
+  await ev("document.querySelector('.mode-btn[data-mode=\"wysiwyg\"]').click()");
+  await sleep(700);
+  await caretIn("wysiwyg", "parent done");
+  const wCursorTask = await ev("window.__piWebNotes.getCursorTask()");
+  assert.equal(wCursorTask?.line ?? -1, 8, `WYSIWYG caret→line mismatch: ${JSON.stringify(wCursorTask)}`);
+  await pressAltA(true);
+  await sleep(700);
+  disk = readFileSync(join(vaultDir, tasksRel), "utf8");
+  assert.ok(!disk.includes("parent done") && !disk.includes("child open") && !disk.includes("plain child"), `WYSIWYG ⌥⇧A did not move subtree: ${disk}`);
+  assert.ok(disk.includes("* [ ] sibling open"), `WYSIWYG ⌥⇧A touched the open sibling: ${disk}`);
+  // WYSIWYG serializes the sub-list as a loose list (blank lines between items) on the pre-archive
+  // save; the archive must receive exactly what the note held, blank lines included.
+  assert.match(
+    readFileSync(join(vaultDir, archiveRel), "utf8"),
+    /\n\n\* \[X\] parent done\n+  - \[ \] child open\n+  - plain child\n$/,
+    "subtree not archived verbatim",
+  );
+  console.log("PASS  WYSIWYG ⌥⇧A archives a done parent with its sub-list");
+
+  // ⌥A from any mode: every remaining completed task goes; open tasks, code and prose stay.
+  await ev("document.querySelector('.mode-btn[data-mode=\"ir\"]').click()");
+  await sleep(600);
+  await ev("document.querySelector('.vditor-ir pre.vditor-reset').focus()");
+  writeFileSync(join(vaultDir, tasksRel), tasksNote, "utf8");
+  await ev(`window.__piWebNotes.openNote(${JSON.stringify(tasksRel)}, { forceReload: true })`);
+  await sleep(600);
+  await pressAltA(false);
+  await sleep(700);
+  disk = readFileSync(join(vaultDir, tasksRel), "utf8");
+  for (const keep of ["open one", "keep me", "sibling open", "code not task", "After.", "## Deep"]) assert.ok(disk.includes(keep), `⌥A lost: ${keep}`);
+  for (const gone of ["done with image", "| a | b |", "tick me later", "parent done", "child open"]) assert.ok(!disk.includes(gone), `⌥A kept: ${gone}`);
+  const t_allToast = await ev("document.getElementById('toast').textContent");
+  assert.ok(t_allToast.includes("Archived 4 tasks"), `unexpected ⌥A toast: ${t_allToast}`);
+  const archiveNow = readFileSync(join(vaultDir, archiveRel), "utf8");
+  // Vditor re-serializes a task that owns a nested list as a loose list (blank lines, "<p>" wrapper)
+  // on the pre-archive save; the archive receives exactly what the note held.
+  assert.ok(
+    archiveNow.endsWith(
+      "\n\n* [X]  done with image\n  ![image](i/dot.png)\n* [X] \n  | a | b |\n  | - | - |\n  | 1 | 2 |\n* [X]  tick me later\n* [X]  parent done\n\n  - [ ]  child open\n\n  - plain child\n",
+    ),
+    `⌥A batch wrong:\n${archiveNow}`,
+  );
+  console.log("PASS  ⌥A archives all completed tasks (code/open untouched)");
+
+  // Menu entry path and the archive file itself open as a normal note.
+  await ev("document.getElementById('menu-btn').click(); document.querySelector('#menu-pop button[data-action=\"archive-all-tasks\"]').click();");
+  await sleep(500);
+  const noneToast = await ev("document.getElementById('toast').textContent");
+  assert.ok(noneToast.includes("No completed tasks"), `expected empty toast, got: ${noneToast}`);
+  await ev(`window.__piWebNotes.openNote(${JSON.stringify(archiveRel)}, { forceReload: true })`);
+  await sleep(600);
+  assert.ok(await ev(`[...document.querySelectorAll('#note-list li')].some(li => li.dataset.path === ${JSON.stringify(archiveRel)})`), "archive file should be listed next to its notes");
+  console.log("PASS  menu action + archive file listed/openable");
+
   // Mobile viewport sanity check (390x844).
   await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
   await sleep(250);

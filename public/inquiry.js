@@ -82,7 +82,7 @@ export function stripHashtags(text, onlyTags = null) {
   return cleaned.replace(/[ \t]{2,}/g, " ").trim();
 }
 
-function splitLinesKeepEnds(text) {
+export function splitLinesKeepEnds(text) {
   const normalized = String(text || "").replace(/\r\n/g, "\n");
   if (!normalized) return [];
   const parts = normalized.split("\n");
@@ -92,7 +92,7 @@ function splitLinesKeepEnds(text) {
   return lines;
 }
 
-function frontmatterEndLine(lines) {
+export function frontmatterEndLine(lines) {
   if (lines.length < 3) return 0;
   if (lines[0].replace(/\n$/, "") !== "---") return 0;
   let sawField = false;

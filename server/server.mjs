@@ -12,6 +12,7 @@ import {
 import { createVault, VaultError } from "./vault.mjs";
 import { createPiWebClient, PiWebError } from "./piweb.mjs";
 import { DEFAULT_MODEL_SPECS, parseInquiryAt, scanInquiries, removeSectionLines, removeSectionsLines } from "../public/inquiry.js";
+import { ARCHIVE_TITLE, appendToArchive, archivePathFor, findTaskBlocks, removeTaskBlocks } from "../public/tasks.js";
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -231,7 +232,7 @@ export function createNotesServer(overrides = {}) {
     };
   }
 
-  function loadVerifiedNoteForInquiry(body) {
+  function loadVerifiedEditableNote(body) {
     if (typeof body.baseSha256 !== "string" || !/^[0-9a-f]{64}$/.test(body.baseSha256)) {
       throw new VaultError(400, "baseSha256 must be a 64-char hex string");
     }
@@ -353,7 +354,7 @@ export function createNotesServer(overrides = {}) {
       if (method === "POST" && pathname === "/api/inquiry/send") {
         requireJsonPost(req);
         const body = await readJsonBody(req);
-        const note = loadVerifiedNoteForInquiry(body);
+        const note = loadVerifiedEditableNote(body);
         const parsed = parseInquiryAt(note.content, {
           headingIndex: body.headingIndex,
           expectedHeading: body.expectedHeading,
@@ -405,7 +406,7 @@ export function createNotesServer(overrides = {}) {
       if (method === "POST" && pathname === "/api/inquiry/send-all") {
         requireJsonPost(req);
         const body = await readJsonBody(req);
-        const note = loadVerifiedNoteForInquiry(body);
+        const note = loadVerifiedEditableNote(body);
         const scan = scanInquiries(note.content, { triggerTag: config.inquiryTriggerTag });
         if (scan.tasks.length === 0) {
           return sendJson(
@@ -474,6 +475,87 @@ export function createNotesServer(overrides = {}) {
                   mtimeMs: saved.mtimeMs,
                 }
               : {}),
+          },
+          sec,
+        );
+      }
+
+      if (method === "POST" && pathname === "/api/tasks/archive") {
+        requireJsonPost(req);
+        const body = await readJsonBody(req);
+        const note = loadVerifiedEditableNote(body);
+        const archivePath = archivePathFor(note.path);
+        if (archivePath === note.path) {
+          throw new VaultError(400, "this note is already the task archive");
+        }
+        const found = findTaskBlocks(note.content, { all: body.all === true, line: body.all === true ? null : body.line });
+        if (!found.ok) {
+          throw new VaultError(found.status, found.error);
+        }
+
+        // Read the archive before touching anything; a stale or read-only archive aborts with the note untouched.
+        let existing = null;
+        try {
+          existing = vault.readNote(archivePath);
+        } catch (err) {
+          if (!(err instanceof VaultError) || err.status !== 404) throw err;
+        }
+        const base = {
+          ok: true,
+          archived: 0,
+          path: note.path,
+          archivePath,
+          archiveCreated: !existing,
+          archiveContent: existing?.content ?? null,
+          archiveSha256: existing?.sha256 ?? null,
+          archivePreviousContent: existing?.content ?? null,
+          previousContent: note.content,
+          updatedContent: note.content,
+          sha256: note.sha256,
+        };
+        if (existing && !existing.editable) {
+          throw new VaultError(400, `archive note is read-only (${existing.reason || "unsupported encoding"})`, { file: "archive" });
+        }
+        if (found.blocks.length === 0) {
+          return sendJson(res, 200, base, sec);
+        }
+
+        // Archive first: if the note write fails below the tasks exist twice, never zero times.
+        const archiveContent = appendToArchive(existing?.content, note.content, found.blocks);
+        let archiveSaved;
+        try {
+          archiveSaved = existing
+            ? await vault.writeNote(archivePath, archiveContent, existing.sha256)
+            : await vault.createNote(archivePath, archiveContent);
+        } catch (err) {
+          if (err instanceof VaultError) err.extra = { ...err.extra, file: "archive" };
+          throw err;
+        }
+
+        const updatedContent = removeTaskBlocks(note.content, found.blocks);
+        let saved;
+        try {
+          saved = await vault.writeNote(note.path, updatedContent, note.sha256);
+        } catch (err) {
+          try {
+            await vault.writeNote(archivePath, existing ? existing.content : `${ARCHIVE_TITLE}\n\n`, archiveSaved.sha256);
+          } catch (rollbackErr) {
+            console.warn("[pi-web-notes] archive rollback failed:", rollbackErr.message);
+          }
+          if (err instanceof VaultError) err.extra = { ...err.extra, file: "note" };
+          throw err;
+        }
+
+        return sendJson(
+          res,
+          200,
+          {
+            ...base,
+            archived: found.blocks.length,
+            archiveContent,
+            archiveSha256: archiveSaved.sha256,
+            updatedContent,
+            sha256: saved.sha256,
           },
           sec,
         );

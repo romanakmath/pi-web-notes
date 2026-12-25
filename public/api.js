@@ -107,3 +107,14 @@ export async function sendAllInquiries({ path, baseSha256 }) {
     }),
   );
 }
+
+/** Moves completed tasks into "Archived tasks.md" next to the note. `line` targets the task under the caret. */
+export async function archiveTasks({ path, baseSha256, all = false, line = null }) {
+  return parseJson(
+    await fetch("./api/tasks/archive", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, baseSha256, all, line }),
+    }),
+  );
+}
