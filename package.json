@@ -4,7 +4,7 @@
   "description": "Independent Vditor-based Markdown notes app designed to sit cleanly beside pi-web",
   "main": "index.js",
   "scripts": {
-    "test": "node --test test/vault.test.mjs test/server.test.mjs test/inquiry.test.mjs test/tasks.test.mjs test/piweb.test.mjs test/bridge.test.mjs",
+    "test": "node --test test/vault.test.mjs test/server.test.mjs test/inquiry.test.mjs test/tasks.test.mjs test/piweb.test.mjs test/bridge.test.mjs test/paste.test.mjs",
     "test:piweb": "node test/piweb-compat.mjs",
     "start": "node server/main.mjs",
     "e2e": "node test/e2e-browser.mjs"

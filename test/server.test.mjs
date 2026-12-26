@@ -671,3 +671,79 @@ test("NOTES_ALLOWED_HOSTS accepts host:port for Host, Origin, CORS, and frame-an
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("POST /api/url-title validates input, blocks private targets, and returns fetched titles", async () => {
+  const dir = makeVault();
+  const realApp = createNotesServer({ port: 0, vaultRoot: dir });
+  const { port: realPort } = await realApp.listen();
+  const realBase = `http://127.0.0.1:${realPort}`;
+  try {
+    // Disallowed content type -> 415.
+    const badCt = await fetch(`${realBase}/api/url-title`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: "https://example.com",
+    });
+    assert.equal(badCt.status, 415);
+
+    // Disallowed Origin -> 403.
+    const badOrigin = await fetch(`${realBase}/api/url-title`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "https://evil.example" },
+      body: JSON.stringify({ url: "https://example.com" }),
+    });
+    assert.equal(badOrigin.status, 403);
+
+    // Non-http scheme -> 400.
+    const badScheme = await fetch(`${realBase}/api/url-title`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: "file:///etc/passwd" }),
+    });
+    assert.equal(badScheme.status, 400);
+
+    // Loopback/metadata SSRF targets are blocked safely (no request made).
+    for (const target of ["http://127.0.0.1:30141/", "http://169.254.169.254/latest/meta-data/", "http://[::1]/"]) {
+      const res = await fetch(`${realBase}/api/url-title`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: target }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.title, null);
+      assert.equal(body.source, "blocked");
+    }
+  } finally {
+    await realApp.close();
+  }
+
+  const seen = [];
+  const mockApp = createNotesServer({
+    port: 0,
+    vaultRoot: dir,
+    urlTitleFetcher: async (url) => {
+      seen.push(url);
+      return { url, title: "Mocked Page Title", hostname: "example.com", source: "fetch" };
+    },
+  });
+  const { port: mockPort } = await mockApp.listen();
+  try {
+    const res = await fetch(`http://127.0.0.1:${mockPort}/api/url-title`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: "https://example.com/article" }),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      url: "https://example.com/article",
+      title: "Mocked Page Title",
+      hostname: "example.com",
+      source: "fetch",
+    });
+    assert.deepEqual(seen, ["https://example.com/article"]);
+  } finally {
+    await mockApp.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

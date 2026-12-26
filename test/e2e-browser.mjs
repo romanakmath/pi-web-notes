@@ -127,11 +127,24 @@ const mockPiWebPort = mockPiWeb.address().port;
 
 const mockPiWebUrl = `http://127.0.0.1:${mockPiWebPort}`;
 
+const urlTitleCalls = [];
+const mockTitles = new Map([
+  ["https://example.com/guide", "Awesome Guide - YouTube"],
+  ["https://example.com/sv", "SV Title | GitHub"],
+  ["https://example.com/rich", "Rich Title – Wikipedia"],
+]);
 const app = createNotesServer({
   port: 0,
   vaultRoot: vaultDir,
   piWebUrl: mockPiWebUrl,
   frameAncestors: ["'self'", mockPiWebUrl],
+  urlTitleFetcher: async (rawUrl) => {
+    urlTitleCalls.push(rawUrl);
+    if (mockTitles.has(rawUrl)) {
+      return { url: rawUrl, title: mockTitles.get(rawUrl), hostname: new URL(rawUrl).hostname, source: "fetch" };
+    }
+    return { url: rawUrl, title: null, hostname: new URL(rawUrl).hostname, source: "error" };
+  },
 });
 const { port } = await app.listen();
 const baseUrl = `http://127.0.0.1:${port}`;
@@ -804,6 +817,267 @@ try {
     status: "Not found",
   });
   console.log("PASS  404 clears stale editor and shows Not found banner");
+
+  // Smart paste (⌘⇧V) E2E across IR, SV, and WYSIWYG modes using real key events + Clipboard API.
+  const pasteRel = "World-perspectives/SmartPaste.md";
+  writeFileSync(join(vaultDir, pasteRel), "Hello  world\n\n```js\n\n```\n", "utf8");
+  await cdp("Page.bringToFront");
+  await cdp("Emulation.setFocusEmulationEnabled", { enabled: true });
+  await cdp("Browser.grantPermissions", {
+    permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
+    origin: baseUrl,
+  });
+  const setClipboard = async ({ text = "", html = "" }) => {
+    await ev(`(async () => {
+      const data = {};
+      if (${JSON.stringify(text)}) data["text/plain"] = new Blob([${JSON.stringify(text)}], { type: "text/plain" });
+      if (${JSON.stringify(html)}) data["text/html"] = new Blob([${JSON.stringify(html)}], { type: "text/html" });
+      await navigator.clipboard.write([new ClipboardItem(data)]);
+    })()`);
+  };
+  const pressCmdShiftV = async () => {
+    await cdp("Input.dispatchKeyEvent", {
+      type: "keyDown",
+      modifiers: 12, // Meta(4) + Shift(8)
+      key: "v",
+      code: "KeyV",
+      windowsVirtualKeyCode: 86,
+      nativeVirtualKeyCode: 9,
+    });
+    await cdp("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      modifiers: 12,
+      key: "v",
+      code: "KeyV",
+      windowsVirtualKeyCode: 86,
+      nativeVirtualKeyCode: 9,
+    });
+  };
+  const setCaretInText = async (selector, needle, offset) => {
+    const res = await ev(`(() => {
+      const root = document.querySelector(${JSON.stringify(selector)});
+      if (!root) return { ok: false, html: "<no root>" };
+      root.focus();
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const idx = walker.currentNode.nodeValue.indexOf(${JSON.stringify(needle)});
+        if (idx >= 0) {
+          const r = document.createRange();
+          r.setStart(walker.currentNode, idx + ${offset});
+          r.collapse(true);
+          const s = window.getSelection();
+          s.removeAllRanges();
+          s.addRange(r);
+          return { ok: true };
+        }
+      }
+      return { ok: false, html: root.innerHTML };
+    })()`);
+    assert.equal(res.ok, true, `failed to place caret at ${needle}+${offset} in ${selector}; html=${JSON.stringify(res.html)}`);
+  };
+  const selectTextIn = async (selector, needle) => {
+    const ok = await ev(`(() => {
+      const root = document.querySelector(${JSON.stringify(selector)});
+      if (!root) return false;
+      root.focus();
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const idx = walker.currentNode.nodeValue.indexOf(${JSON.stringify(needle)});
+        if (idx >= 0) {
+          const r = document.createRange();
+          r.setStart(walker.currentNode, idx);
+          r.setEnd(walker.currentNode, idx + ${needle.length});
+          const s = window.getSelection();
+          s.removeAllRanges();
+          s.addRange(r);
+          return true;
+        }
+      }
+      return false;
+    })()`);
+    assert.equal(ok, true, `failed to select ${needle} in ${selector}`);
+  };
+
+  // --- IR mode ---
+  await ev("document.querySelector('.mode-btn[data-mode=\"ir\"]').click()");
+  await sleep(500);
+  await ev(`window.__piWebNotes.openNote(${JSON.stringify(pasteRel)}, { forceReload: true })`);
+  await sleep(600);
+  urlTitleCalls.length = 0;
+
+  // 1) Plain URL mid-sentence -> server title fetch + brand suffix strip.
+  await setClipboard({ text: "https://example.com/guide" });
+  await setCaretInText(".vditor-ir pre.vditor-reset", "Hello  world", 6);
+  await pressCmdShiftV();
+  await sleep(500);
+  let md = await ev("window.__piWebNotes.getValue()");
+  assert.ok(md.includes("Hello [Awesome Guide](https://example.com/guide) world"), `IR plain URL paste failed: ${JSON.stringify(md)}`);
+  assert.deepEqual(urlTitleCalls, ["https://example.com/guide"]);
+  assert.equal(md.includes("\u200b"), false, `IR ZWSP leaked: ${JSON.stringify(md)}`);
+
+  // 2) Repeat same URL -> cache hit (no extra fetch).
+  await setCaretInText(".vditor-ir pre.vditor-reset", "world", 5);
+  await pressCmdShiftV();
+  await sleep(350);
+  md = await ev("window.__piWebNotes.getValue()");
+  assert.equal(md.split("[Awesome Guide](https://example.com/guide)").length - 1, 2, `IR cached repeat failed: ${JSON.stringify(md)}`);
+  assert.equal(urlTitleCalls.length, 1, `expected client cache hit, got calls: ${JSON.stringify(urlTitleCalls)}`);
+
+  // 3) Instant Copy-Link HTML anchor -> zero network fetch.
+  await setClipboard({
+    text: "https://example.com/instant",
+    html: '<a href="https://example.com/instant">Instant Label | GitHub</a>',
+  });
+  await setCaretInText(".vditor-ir pre.vditor-reset", "world", 5);
+  await pressCmdShiftV();
+  await sleep(350);
+  md = await ev("window.__piWebNotes.getValue()");
+  assert.ok(md.includes("[Instant Label](https://example.com/instant)"), `IR instant anchor failed: ${JSON.stringify(md)}`);
+  assert.equal(urlTitleCalls.length, 1, `instant anchor must not fetch: ${JSON.stringify(urlTitleCalls)}`);
+
+  // 4) Selection wrap -> [selected](url) with zero fetch.
+  await setClipboard({ text: "https://example.com/wrap" });
+  await selectTextIn(".vditor-ir pre.vditor-reset", "Hello");
+  await pressCmdShiftV();
+  await sleep(350);
+  md = await ev("window.__piWebNotes.getValue()");
+  assert.ok(md.includes("[Hello](https://example.com/wrap)"), `IR selection wrap failed: ${JSON.stringify(md)}`);
+  assert.equal(urlTitleCalls.length, 1, `selection wrap must not fetch: ${JSON.stringify(urlTitleCalls)}`);
+
+  // 5) Failed title fetch -> hostname fallback.
+  await setClipboard({ text: "https://www.offline.example/page" });
+  await setCaretInText(".vditor-ir pre.vditor-reset", "world", 5);
+  await pressCmdShiftV();
+  await sleep(450);
+  md = await ev("window.__piWebNotes.getValue()");
+  assert.ok(md.includes("[offline.example](https://www.offline.example/page)"), `IR fallback failed: ${JSON.stringify(md)}`);
+  assert.equal(urlTitleCalls.length, 2);
+
+  // 6) Google AI rich HTML (heading + bold + italic + inline code + nested list + table) via Lute.
+  await ev(`window.__piWebNotes.openNote(${JSON.stringify(pasteRel)}, { forceReload: true })`);
+  await sleep(500);
+  const googleAiHtml = '<h3>Overview</h3><p>This is <strong>bold</strong> and <em>italic</em> and <code>npm test</code>.</p><ul><li>One<ul><li>Nested</li></ul></li><li>Two</li></ul><table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1 | x</td><td>2</td></tr></tbody></table>';
+  await setClipboard({ text: "Overview This is bold and italic and npm test.", html: googleAiHtml });
+  await setCaretInText(".vditor-ir pre.vditor-reset", "Hello  world", 12);
+  await pressCmdShiftV();
+  await sleep(500);
+  md = await ev("window.__piWebNotes.getValue()");
+  assert.ok(md.includes("### Overview"), `IR rich heading missing: ${JSON.stringify(md)}`);
+  assert.ok(md.includes("**bold**"), `IR rich bold missing: ${JSON.stringify(md)}`);
+  assert.ok(md.includes("*italic*"), `IR rich italic missing: ${JSON.stringify(md)}`);
+  assert.ok(md.includes("`npm test`"), `IR rich code missing: ${JSON.stringify(md)}`);
+  assert.ok(md.includes("Nested"), `IR rich nested list missing: ${JSON.stringify(md)}`);
+  assert.ok(md.includes("1 \\| x") || md.includes("1 | x"), `IR rich table missing: ${JSON.stringify(md)}`);
+  assert.equal(md.includes("\u200b"), false, `IR rich ZWSP leaked: ${JSON.stringify(md)}`);
+
+  // 7) Recall timestamp link HTML.
+  await setClipboard({
+    text: "00:27 First claim",
+    html: '<span><a href="https://www.youtube.com/watch?v=abc&amp;t=27s">00:27</a></span> First claim',
+  });
+  await setCaretInText(".vditor-ir pre.vditor-reset", "world", 5);
+  await pressCmdShiftV();
+  await sleep(400);
+  md = await ev("window.__piWebNotes.getValue()");
+  assert.ok(md.includes("[00:27](https://www.youtube.com/watch?v=abc&t=27s) First claim"), `IR Recall link failed: ${JSON.stringify(md)}`);
+
+  // 8) Inside fenced code block -> raw URL verbatim, zero fetch.
+  urlTitleCalls.length = 0;
+  await setClipboard({ text: "https://example.com/in-code" });
+  const inCodeOk = await ev(`(() => {
+    const code = document.querySelector('.vditor-ir pre.vditor-reset [data-type="code-block"] code');
+    if (!code) return false;
+    document.querySelector('.vditor-ir pre.vditor-reset').focus();
+    const r = document.createRange();
+    r.selectNodeContents(code);
+    r.collapse(true);
+    const s = window.getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+    return true;
+  })()`);
+  assert.equal(inCodeOk, true);
+  await pressCmdShiftV();
+  await sleep(400);
+  md = await ev("window.__piWebNotes.getValue()");
+  assert.ok(md.includes("```js\nhttps://example.com/in-code"), `IR code-block verbatim failed: ${JSON.stringify(md)}`);
+  assert.equal(urlTitleCalls.length, 0, `code block paste must not fetch: ${JSON.stringify(urlTitleCalls)}`);
+  console.log("PASS  IR ⌘⇧V (fetch, cache, instant anchor, selection wrap, fallback, Google AI HTML, Recall HTML, code block)");
+
+  // --- SV mode ---
+  const pasteSvRel = "World-perspectives/SmartPaste-sv.md";
+  writeFileSync(join(vaultDir, pasteSvRel), "Hello  world\n\n```js\n\n```\n", "utf8");
+  await ev("document.querySelector('.mode-btn[data-mode=\"sv\"]').click()");
+  await sleep(500);
+  await ev(`window.__piWebNotes.openNote(${JSON.stringify(pasteSvRel)}, { forceReload: true })`);
+  await sleep(500);
+  urlTitleCalls.length = 0;
+  await setClipboard({ text: "https://example.com/sv" });
+  await ev(`(() => { const sv = document.querySelector('textarea.vditor-sv'); sv.focus(); sv.setSelectionRange(6, 6); })()`);
+  await pressCmdShiftV();
+  await sleep(450);
+  md = await ev("window.__piWebNotes.getValue()");
+  assert.ok(md.includes("Hello [SV Title](https://example.com/sv) world"), `SV plain URL failed: ${JSON.stringify(md)}`);
+  assert.deepEqual(urlTitleCalls, ["https://example.com/sv"]);
+
+  // SV rich HTML paste (check for ZWSP leakage!).
+  await setClipboard({ text: "Overview This is bold and italic and npm test.", html: googleAiHtml });
+  await ev(`(() => { const sv = document.querySelector('textarea.vditor-sv'); sv.focus(); sv.setSelectionRange(sv.value.length, sv.value.length); })()`);
+  await pressCmdShiftV();
+  await sleep(450);
+  md = await ev("window.__piWebNotes.getValue()");
+  assert.ok(md.includes("### Overview") && md.includes("**bold**") && md.includes("*italic*"), `SV rich HTML failed: ${JSON.stringify(md)}`);
+  assert.equal(md.includes("\u200b"), false, `SV rich HTML leaked ZWSP: ${JSON.stringify(md)}`);
+
+  // SV inside fenced code block -> raw URL verbatim.
+  urlTitleCalls.length = 0;
+  await setClipboard({ text: "https://example.com/sv-code" });
+  await ev(`(() => { const sv = document.querySelector('textarea.vditor-sv'); const i = sv.value.indexOf('\`\`\`js\\n') + 6; sv.focus(); sv.setSelectionRange(i, i); })()`);
+  await pressCmdShiftV();
+  await sleep(400);
+  md = await ev("window.__piWebNotes.getValue()");
+  assert.ok(md.includes("\`\`\`js\nhttps://example.com/sv-code"), `SV code block paste failed: ${JSON.stringify(md)}`);
+  assert.equal(urlTitleCalls.length, 0);
+  console.log("PASS  SV ⌘⇧V (fetch, Google AI HTML without ZWSP, code block)");
+
+  // --- WYSIWYG (Rich) mode ---
+  const pasteRichRel = "World-perspectives/SmartPaste-rich.md";
+  writeFileSync(join(vaultDir, pasteRichRel), "Hello  world\n\n```js\n\n```\n", "utf8");
+  await ev("document.querySelector('.mode-btn[data-mode=\"wysiwyg\"]').click()");
+  await sleep(600);
+  await ev(`window.__piWebNotes.openNote(${JSON.stringify(pasteRichRel)}, { forceReload: true })`);
+  await sleep(500);
+  urlTitleCalls.length = 0;
+  await setClipboard({ text: "https://example.com/rich" });
+  await setCaretInText(".vditor-wysiwyg pre.vditor-reset", "Hello  world", 6);
+  await pressCmdShiftV();
+  await sleep(450);
+  md = await ev("window.__piWebNotes.getValue()");
+  assert.ok(md.includes("Hello [Rich Title](https://example.com/rich) world"), `WYSIWYG plain URL failed: ${JSON.stringify(md)}`);
+  assert.deepEqual(urlTitleCalls, ["https://example.com/rich"]);
+
+  await setClipboard({
+    text: "00:27 First claim",
+    html: '<span><a href="https://www.youtube.com/watch?v=abc&amp;t=27s">00:27</a></span> First claim',
+  });
+  await setCaretInText(".vditor-wysiwyg pre.vditor-reset", "world", 5);
+  await pressCmdShiftV();
+  await sleep(400);
+  md = await ev("window.__piWebNotes.getValue()");
+  assert.ok(md.includes("[00:27](https://www.youtube.com/watch?v=abc&t=27s) First claim"), `WYSIWYG Recall link failed: ${JSON.stringify(md)}`);
+  console.log("PASS  WYSIWYG ⌘⇧V (fetch, Recall HTML)");
+
+  // Search input guard: ⌘⇧V inside #search-input must not fetch URL title.
+  urlTitleCalls.length = 0;
+  await setClipboard({ text: "https://example.com/search" });
+  await ev("document.getElementById('search-input').focus()");
+  await pressCmdShiftV();
+  await sleep(300);
+  assert.equal(urlTitleCalls.length, 0, "search input must not trigger smart paste fetch");
+  console.log("PASS  #search-input guard skips smart paste");
+
+  await ev("document.querySelector('.mode-btn[data-mode=\"ir\"]').click()");
+  await sleep(500);
 
   // Cross-frame parent harness: pi-notes:ready + pi-notes:open -> pi-notes:open-result.
   const harnessSrc = `${baseUrl}/?note=${encodeURIComponent(linesRel)}&lines=11-12`;

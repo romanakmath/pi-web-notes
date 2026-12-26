@@ -12,6 +12,7 @@ import {
 } from "./config.mjs";
 import { createVault, VaultError } from "./vault.mjs";
 import { createPiWebClient, PiWebError } from "./piweb.mjs";
+import { createUrlTitleFetcher, validateTargetUrl } from "./url-title.mjs";
 import { DEFAULT_MODEL_SPECS, parseInquiryAt, scanInquiries, removeSectionLines, removeSectionsLines } from "../public/inquiry.js";
 import { ARCHIVE_TITLE, appendToArchive, archivePathFor, findTaskBlocks, removeTaskBlocks } from "../public/tasks.js";
 
@@ -93,6 +94,7 @@ export function createNotesServer(overrides = {}) {
     password: config.piWebPassword,
     timeoutMs: config.piWebTimeoutMs,
   });
+  const fetchUrlTitle = overrides.urlTitleFetcher ?? createUrlTitleFetcher();
   const sseClients = new Set();
   let watcher = null;
   let debounceTimer = null;
@@ -573,6 +575,19 @@ export function createNotesServer(overrides = {}) {
           },
           sec,
         );
+      }
+
+      if (method === "POST" && pathname === "/api/url-title") {
+        requireJsonPost(req);
+        const body = await readJsonBody(req, 16 * 1024);
+        let validated;
+        try {
+          validated = validateTargetUrl(body.url);
+        } catch (err) {
+          throw new VaultError(400, err.message);
+        }
+        const result = await fetchUrlTitle(validated.href);
+        return sendJson(res, 200, result, sec);
       }
 
       if (method === "GET" && pathname === "/api/asset") {

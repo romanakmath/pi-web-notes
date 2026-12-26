@@ -11,6 +11,15 @@ import {
 } from "./inquiry.js";
 import { ARCHIVE_TITLE, findTasks, taskTextMatches } from "./tasks.js";
 import {
+  cleanTitle,
+  createTitleCache,
+  extractInstantTitle,
+  extractSingleUrl,
+  formatMarkdownLink,
+  hostnameFromUrl,
+  shouldWrapSelection,
+} from "./paste.js";
+import {
   allowedParentOrigins,
   formatLineRange,
   lineRangeToOffsets,
@@ -1417,6 +1426,230 @@ function connectWatch() {
 
 // ---------------- wire UI ----------------
 
+// ---------------- smart paste (⌘⇧V) ----------------
+
+const pasteState = {
+  inFlight: false,
+  titleCache: createTitleCache(),
+};
+
+function getActiveEditorElement(mode = state.mode) {
+  return state.vditor?.vditor?.[mode]?.element || null;
+}
+
+function saveEditorSelection(target) {
+  if (!target) return null;
+  if (typeof target.selectionStart === "number" && typeof target.selectionEnd === "number") {
+    return { kind: "input", target, start: target.selectionStart, end: target.selectionEnd };
+  }
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!target.contains(range.startContainer) || !target.contains(range.endContainer)) return null;
+  return { kind: "dom", target, range: range.cloneRange() };
+}
+
+function restoreEditorSelection(saved) {
+  if (!saved || !saved.target || !saved.target.isConnected) return false;
+  saved.target.focus?.();
+  if (saved.kind === "input") {
+    saved.target.setSelectionRange(saved.start, saved.end);
+    return true;
+  }
+  try {
+    const sel = window.getSelection();
+    if (!sel) return false;
+    sel.removeAllRanges();
+    sel.addRange(saved.range);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isOffsetInFencedCode(source, offset) {
+  const before = String(source || "").slice(0, Math.max(0, offset));
+  let fence = null;
+  for (const line of before.split(/\r?\n/)) {
+    const m = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (!m) continue;
+    const marker = m[1];
+    if (!fence) fence = marker;
+    else if (marker[0] === fence[0] && marker.length >= fence.length && /^\s*$/.test(line.slice(m[0].length))) {
+      fence = null;
+    }
+  }
+  return fence !== null;
+}
+
+function isCursorInCode(mode, target) {
+  if (!target) return false;
+  if (mode === "sv") {
+    if (typeof target.selectionStart === "number") {
+      return isOffsetInFencedCode(target.value, target.selectionStart);
+    }
+    const sel = window.getSelection();
+    const node = sel?.anchorNode;
+    const el = node && target.contains(node) ? (node.nodeType === 3 ? node.parentElement : node) : null;
+    return Boolean(el?.closest?.('[data-type="code-block"], [data-type="code-span"]'));
+  }
+  const sel = window.getSelection();
+  const node = sel?.anchorNode;
+  if (!node || !target.contains(node)) return false;
+  const el = node.nodeType === 3 ? node.parentElement : node;
+  return Boolean(el?.closest?.("code"));
+}
+
+async function readClipboardPayload() {
+  if (navigator.clipboard?.read) {
+    try {
+      const items = await navigator.clipboard.read();
+      let text = "";
+      let html = "";
+      let uriList = "";
+      const files = [];
+      for (const item of items) {
+        if (!html && item.types.includes("text/html")) {
+          html = await (await item.getType("text/html")).text();
+        }
+        if (!text && item.types.includes("text/plain")) {
+          text = await (await item.getType("text/plain")).text();
+        }
+        if (!uriList && item.types.includes("text/uri-list")) {
+          uriList = await (await item.getType("text/uri-list")).text();
+        }
+        for (const type of item.types) {
+          if (type.startsWith("image/")) {
+            const blob = await item.getType(type);
+            const ext = type.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "png";
+            files.push(new File([blob], `pasted.${ext}`, { type }));
+          }
+        }
+      }
+      return { ok: true, text, html, uriList, files };
+    } catch {
+      // Fall through to readText() when rich clipboard read is denied or unsupported.
+    }
+  }
+  if (navigator.clipboard?.readText) {
+    try {
+      const text = await navigator.clipboard.readText();
+      return { ok: true, text, html: "", uriList: "", files: [] };
+    } catch (err) {
+      return { ok: false, error: err };
+    }
+  }
+  return { ok: false, error: new Error("Clipboard API unavailable") };
+}
+
+function dispatchSyntheticPaste(rootTarget, { text = "", html = "", files = [] } = {}) {
+  if (!rootTarget || !rootTarget.isConnected) return false;
+  const sel = window.getSelection();
+  const anchor = sel?.anchorNode;
+  const caretEl = anchor ? (anchor.nodeType === 3 ? anchor.parentElement : anchor) : null;
+  const target = caretEl && rootTarget.contains(caretEl) ? caretEl : rootTarget;
+  const dt = new DataTransfer();
+  if (text) dt.setData("text/plain", text);
+  if (html) dt.setData("text/html", html);
+  for (const file of files) {
+    dt.items.add(file);
+  }
+  const ev = new ClipboardEvent("paste", {
+    bubbles: true,
+    cancelable: true,
+    clipboardData: dt,
+  });
+  target.dispatchEvent(ev);
+  return true;
+}
+
+async function handleSmartPaste() {
+  if (!state.activeNote?.editable || !state.vditorReady) return;
+  const notePath = state.activeNote.path;
+  const noteMode = state.mode;
+  const editorEl = getActiveEditorElement(noteMode);
+  if (!editorEl) return;
+
+  const savedSelection = saveEditorSelection(editorEl);
+  const selectionText = state.vditor.getSelection() || "";
+  const inCode = isCursorInCode(noteMode, editorEl);
+
+  const payload = await readClipboardPayload();
+  if (!payload.ok) {
+    showToast("Clipboard read blocked — allow clipboard permission or press ⌘V", { duration: 3500 });
+    return;
+  }
+  if (state.activeNote?.path !== notePath || state.mode !== noteMode || !state.vditorReady) return;
+  const currentEditor = getActiveEditorElement(noteMode);
+  if (!currentEditor) return;
+
+  if (inCode) {
+    if (payload.text) {
+      restoreEditorSelection(savedSelection);
+      dispatchSyntheticPaste(currentEditor, { text: payload.text });
+    }
+    return;
+  }
+
+  const singleUrl = extractSingleUrl(payload);
+  if (singleUrl) {
+    restoreEditorSelection(savedSelection);
+    if (shouldWrapSelection(selectionText)) {
+      dispatchSyntheticPaste(currentEditor, { text: formatMarkdownLink(selectionText, singleUrl) });
+      return;
+    }
+    const instant = extractInstantTitle(payload.html, singleUrl);
+    if (instant) {
+      pasteState.titleCache.set(singleUrl, instant);
+      dispatchSyntheticPaste(currentEditor, { text: formatMarkdownLink(instant, singleUrl) });
+      return;
+    }
+    const cached = pasteState.titleCache.get(singleUrl);
+    if (cached) {
+      dispatchSyntheticPaste(currentEditor, { text: formatMarkdownLink(cached, singleUrl) });
+      return;
+    }
+    if (pasteState.inFlight) {
+      showToast("Still fetching link title…", { duration: 1500 });
+      return;
+    }
+    pasteState.inFlight = true;
+    showToast(`🔗 ${hostnameFromUrl(singleUrl)}`, { duration: 3200 });
+    let resolvedTitle = "";
+    try {
+      const res = await api.fetchUrlTitle(singleUrl);
+      if (res?.title) {
+        resolvedTitle = cleanTitle(res.title);
+        if (resolvedTitle) pasteState.titleCache.set(singleUrl, resolvedTitle);
+      }
+    } catch {
+      // Fall back to hostname so paste always completes cleanly.
+    } finally {
+      pasteState.inFlight = false;
+    }
+    if (state.activeNote?.path !== notePath || state.mode !== noteMode || !state.vditorReady) return;
+    const liveEditor = getActiveEditorElement(noteMode);
+    if (!liveEditor) return;
+    restoreEditorSelection(savedSelection);
+    dispatchSyntheticPaste(liveEditor, { text: formatMarkdownLink(resolvedTitle, singleUrl) });
+    return;
+  }
+
+  restoreEditorSelection(savedSelection);
+  if (payload.html && payload.html.trim()) {
+    // Delegate rich HTML conversion directly to Vditor/Lute's own paste pipeline.
+    dispatchSyntheticPaste(currentEditor, { html: payload.html, text: payload.text });
+    return;
+  }
+  if (payload.text) {
+    dispatchSyntheticPaste(currentEditor, { text: payload.text });
+    return;
+  }
+  if (payload.files?.length) {
+    dispatchSyntheticPaste(currentEditor, { files: payload.files });
+  }
+}
+
 function wireEvents() {
   els.sidebarToggle.addEventListener("click", () => {
     setSidebarCollapsed(!els.app.classList.contains("sidebar-collapsed"));
@@ -1556,6 +1789,23 @@ function wireEvents() {
       e.stopPropagation();
       archiveDoneTasks({ all: !e.shiftKey });
       return;
+    }
+    if (
+      !e.isComposing && e.shiftKey && !e.altKey && (e.metaKey !== e.ctrlKey) &&
+      (e.code === "KeyV" || e.key.toLowerCase() === "v") &&
+      state.activeNote?.editable && state.vditorReady
+    ) {
+      const active = document.activeElement;
+      const editorRoot = document.getElementById("editor");
+      if (active && active !== document.body && !editorRoot?.contains(active) && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) {
+        return;
+      }
+      if (editorRoot && (editorRoot.contains(document.activeElement) || editorRoot.contains(window.getSelection()?.anchorNode || null))) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleSmartPaste();
+        return;
+      }
     }
     if (!e.isComposing && e.shiftKey && e.key === "Enter" && (e.metaKey !== e.ctrlKey)) {
       const editorRoot = document.getElementById("editor");

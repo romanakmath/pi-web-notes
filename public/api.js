@@ -118,3 +118,14 @@ export async function archiveTasks({ path, baseSha256, all = false, line = null 
     }),
   );
 }
+
+export async function fetchUrlTitle(url, { signal } = {}) {
+  return parseJson(
+    await fetch("./api/url-title", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url }),
+      signal,
+    }),
+  );
+}
