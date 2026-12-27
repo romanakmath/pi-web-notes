@@ -1895,6 +1895,11 @@ function wireEvents() {
       const next = await offline.setEnabled(!offline.isEnabled());
       els.offlineLabel.textContent = next ? "On" : "Off";
       showToast(next ? "Offline cache enabled (syncing vault…)" : "Offline cache disabled");
+    } else if (action === "mobile-view") {
+      if (state.dirty && !(await saveCurrentNote())) {
+        if (!window.confirm("Unsaved changes could not be saved. Switch to Mobile view anyway?")) return;
+      }
+      location.href = state.activeNote ? `./m.html?note=${encodeURIComponent(state.activeNote.path)}` : "./m.html";
     } else if (action === "popout") {
       window.open(location.href, "_blank", "noopener");
     }
