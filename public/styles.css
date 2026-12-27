@@ -588,21 +588,24 @@ html, body {
     background: rgba(0, 0, 0, 0.35);
   }
   .sidebar-backdrop[hidden] { display: none; }
+  .topbar {
+    gap: 6px;
+    padding: calc(5px + env(safe-area-inset-top, 0px)) 8px 5px;
+  }
+  .topbar-actions { gap: 4px; }
+  .status-pill { padding: 2px 6px; }
   .mode-group { display: none; }
   #outline-toggle { display: none; }
   .app:not(.show-mobile-toolbar) .vditor-toolbar { display: none; }
   #dictate-btn {
-    position: fixed;
-    right: calc(16px + env(safe-area-inset-right, 0px));
-    bottom: calc(18px + max(env(safe-area-inset-bottom, 0px), var(--pwn-kb-offset, 0px)));
-    z-index: 39;
+    order: 3;
     width: 56px;
     height: 56px;
     border-radius: 999px;
     border: 1px solid color-mix(in srgb, var(--fg) 18%, var(--border));
     background: var(--bg-side);
     color: var(--fg);
-    box-shadow: var(--shadow);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
   }
   #dictate-btn:hover { background: var(--bg-hover); }
   #dictate-btn.is-listening {
@@ -620,15 +623,15 @@ html, body {
     height: 20px;
   }
   .toast {
-    bottom: calc(86px + max(env(safe-area-inset-bottom, 0px), var(--pwn-kb-offset, 0px)));
-    right: calc(16px + env(safe-area-inset-right, 0px));
+    top: calc(74px + env(safe-area-inset-top, 0px));
+    bottom: auto;
+    right: calc(10px + env(safe-area-inset-right, 0px));
   }
   .vditor-ir pre.vditor-reset,
   .vditor-wysiwyg pre.vditor-reset,
   .vditor-sv {
     padding-left: 12px !important;
     padding-right: 12px !important;
-    padding-bottom: 88px !important;
   }
 }
 

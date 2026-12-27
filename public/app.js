@@ -211,16 +211,6 @@ function applyMobileToolbar() {
   }
 }
 
-function updateKeyboardOffset() {
-  const vv = window.visualViewport;
-  if (!vv) {
-    document.documentElement.style.setProperty("--pwn-kb-offset", "0px");
-    return;
-  }
-  const kb = Math.max(0, Math.round(window.innerHeight - (vv.offsetTop + vv.height)));
-  document.documentElement.style.setProperty("--pwn-kb-offset", `${kb}px`);
-}
-
 function setSidebarCollapsed(collapsed) {
   els.app.classList.toggle("sidebar-collapsed", collapsed);
   els.sidebarBackdrop.hidden = collapsed || !isMobile();
@@ -2012,14 +2002,7 @@ function wireEvents() {
     );
   });
 
-  window.addEventListener("resize", () => {
-    applyOutlineVisibility();
-    updateKeyboardOffset();
-  });
-  if (window.visualViewport) {
-    window.visualViewport.addEventListener("resize", updateKeyboardOffset, { passive: true });
-    window.visualViewport.addEventListener("scroll", updateKeyboardOffset, { passive: true });
-  }
+  window.addEventListener("resize", applyOutlineVisibility);
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
   window.addEventListener("focus", () => {
     offline?.flushOutbox({
@@ -2041,7 +2024,6 @@ function wireEvents() {
 async function boot() {
   applyTheme();
   applyMobileToolbar();
-  updateKeyboardOffset();
   if (isMobile()) setSidebarCollapsed(true);
   wireEvents();
 
