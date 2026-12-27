@@ -384,14 +384,24 @@ html, body {
 }
 .icon-btn:hover { background: var(--bg-hover); }
 .dictate-btn {
+  width: 34px;
+  height: 34px;
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
+}
+.dictate-btn svg {
+  width: 17px;
+  height: 17px;
 }
 .dictate-btn.is-listening {
   background: #dc2626;
   color: #ffffff;
   border-radius: 999px;
   animation: pwn-dictate-pulse 1.4s ease-in-out infinite;
+}
+.dictate-btn.is-listening svg {
+  width: 13px;
+  height: 13px;
 }
 .dictate-btn.is-listening:hover { background: #b91c1c; }
 .dictate-btn.is-busy {
@@ -401,6 +411,10 @@ html, body {
 @keyframes pwn-dictate-pulse {
   0%, 100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.45); }
   50% { box-shadow: 0 0 0 5px rgba(220, 38, 38, 0); }
+}
+
+@media (min-width: 960px) {
+  .mobile-only-item { display: none; }
 }
 
 .menu-wrap { position: relative; }
@@ -576,10 +590,45 @@ html, body {
   .sidebar-backdrop[hidden] { display: none; }
   .mode-group { display: none; }
   #outline-toggle { display: none; }
+  .app:not(.show-mobile-toolbar) .vditor-toolbar { display: none; }
+  #dictate-btn {
+    position: fixed;
+    right: calc(16px + env(safe-area-inset-right, 0px));
+    bottom: calc(18px + max(env(safe-area-inset-bottom, 0px), var(--pwn-kb-offset, 0px)));
+    z-index: 39;
+    width: 56px;
+    height: 56px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--fg) 18%, var(--border));
+    background: var(--bg-side);
+    color: var(--fg);
+    box-shadow: var(--shadow);
+  }
+  #dictate-btn:hover { background: var(--bg-hover); }
+  #dictate-btn.is-listening {
+    background: #dc2626;
+    border-color: #b91c1c;
+    color: #ffffff;
+  }
+  #dictate-btn.is-listening:hover { background: #b91c1c; }
+  #dictate-btn svg {
+    width: 24px;
+    height: 24px;
+  }
+  #dictate-btn.is-listening svg {
+    width: 20px;
+    height: 20px;
+  }
+  .toast {
+    bottom: calc(86px + max(env(safe-area-inset-bottom, 0px), var(--pwn-kb-offset, 0px)));
+    right: calc(16px + env(safe-area-inset-right, 0px));
+  }
   .vditor-ir pre.vditor-reset,
-  .vditor-wysiwyg pre.vditor-reset {
+  .vditor-wysiwyg pre.vditor-reset,
+  .vditor-sv {
     padding-left: 12px !important;
     padding-right: 12px !important;
+    padding-bottom: 88px !important;
   }
 }
 

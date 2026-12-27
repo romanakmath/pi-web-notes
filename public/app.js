@@ -53,6 +53,7 @@ const els = {
   menuBtn: $("menu-btn"),
   menuPop: $("menu-pop"),
   themeLabel: $("theme-label"),
+  mobileToolbarLabel: $("mobile-toolbar-label"),
   offlineLabel: $("offline-label"),
   banner: $("banner"),
   bannerText: $("banner-text"),
@@ -83,6 +84,7 @@ const state = {
   lineMapExact: false,
   mode: localStorage.getItem("pwn:mode") || "ir",
   outlineOpen: false,
+  mobileToolbarOpen: localStorage.getItem("pwn:mobileToolbar") === "1",
   theme: localStorage.getItem("pwn:theme") || "auto",
   queuedPaths: new Set(),
   pendingConflict: null,
@@ -200,6 +202,23 @@ function showBanner(text, actions = []) {
 
 function isMobile() {
   return window.innerWidth < 960;
+}
+
+function applyMobileToolbar() {
+  els.app.classList.toggle("show-mobile-toolbar", state.mobileToolbarOpen);
+  if (els.mobileToolbarLabel) {
+    els.mobileToolbarLabel.textContent = state.mobileToolbarOpen ? "On" : "Off";
+  }
+}
+
+function updateKeyboardOffset() {
+  const vv = window.visualViewport;
+  if (!vv) {
+    document.documentElement.style.setProperty("--pwn-kb-offset", "0px");
+    return;
+  }
+  const kb = Math.max(0, Math.round(window.innerHeight - (vv.offsetTop + vv.height)));
+  document.documentElement.style.setProperty("--pwn-kb-offset", `${kb}px`);
 }
 
 function setSidebarCollapsed(collapsed) {
@@ -1873,7 +1892,11 @@ function wireEvents() {
       showToast("Copied absolute path");
     } else if (action === "save-conflict-copy") saveConflictCopy();
     else if (action === "rename") renameNoteFlow();
-    else if (action === "toggle-theme") {
+    else if (action === "toggle-mobile-toolbar") {
+      state.mobileToolbarOpen = !state.mobileToolbarOpen;
+      localStorage.setItem("pwn:mobileToolbar", state.mobileToolbarOpen ? "1" : "0");
+      applyMobileToolbar();
+    } else if (action === "toggle-theme") {
       const order = ["auto", "light", "dark"];
       state.theme = order[(order.indexOf(state.theme) + 1) % order.length];
       localStorage.setItem("pwn:theme", state.theme);
@@ -1989,7 +2012,14 @@ function wireEvents() {
     );
   });
 
-  window.addEventListener("resize", applyOutlineVisibility);
+  window.addEventListener("resize", () => {
+    applyOutlineVisibility();
+    updateKeyboardOffset();
+  });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", updateKeyboardOffset, { passive: true });
+    window.visualViewport.addEventListener("scroll", updateKeyboardOffset, { passive: true });
+  }
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
   window.addEventListener("focus", () => {
     offline?.flushOutbox({
@@ -2010,6 +2040,8 @@ function wireEvents() {
 
 async function boot() {
   applyTheme();
+  applyMobileToolbar();
+  updateKeyboardOffset();
   if (isMobile()) setSidebarCollapsed(true);
   wireEvents();
 
