@@ -5,7 +5,7 @@
 const VER = new URL(self.location.href).searchParams.get("v") || "0";
 const VDITOR_CACHE = `pwn-vditor-${VER}`;
 const SHELL_CACHE = `pwn-shell-${VER}`;
-const SHELL_FILES = ["./", "./index.html", "./styles.css", "./app.js", "./api.js", "./bridge.js", "./inquiry.js", "./paste.js", "./offline.js"];
+const SHELL_FILES = ["./", "./index.html", "./styles.css", "./app.js", "./api.js", "./bridge.js", "./dictate.js", "./inquiry.js", "./paste.js", "./offline.js"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

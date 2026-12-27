@@ -27,6 +27,7 @@ import {
   parseLineRange,
   selectInnermostLineMatches,
 } from "./bridge.js";
+import { createDictationController } from "./dictate.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -47,6 +48,7 @@ const els = {
   noteTitle: $("note-title"),
   statusPill: $("status-pill"),
   outlineToggle: $("outline-toggle"),
+  dictateBtn: $("dictate-btn"),
   sendPiBtn: $("send-pi-btn"),
   menuBtn: $("menu-btn"),
   menuPop: $("menu-pop"),
@@ -1650,6 +1652,98 @@ async function handleSmartPaste() {
   }
 }
 
+const MIC_ICON_SVG =
+  '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<rect x="9" y="2" width="6" height="11" rx="3"></rect>' +
+  '<path d="M5 10v1a7 7 0 0 0 14 0v-1"></path>' +
+  '<line x1="12" y1="18" x2="12" y2="22"></line>' +
+  '<line x1="8" y1="22" x2="16" y2="22"></line></svg>';
+const STOP_ICON_SVG =
+  '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">' +
+  '<rect x="2.5" y="2.5" width="11" height="11" rx="2.5"></rect></svg>';
+
+let dictateTarget = null;
+
+function setDictateButtonState(next) {
+  const btn = els.dictateBtn;
+  if (!btn) return;
+  btn.classList.toggle("is-listening", next === "listening");
+  btn.classList.toggle("is-busy", next === "starting" || next === "transcribing");
+  btn.disabled = next === "starting" || next === "transcribing";
+  if (next === "listening") {
+    btn.innerHTML = STOP_ICON_SVG;
+    btn.setAttribute("aria-label", "Stop dictation");
+    btn.title = "Stop and transcribe";
+  } else if (next === "starting") {
+    btn.innerHTML = MIC_ICON_SVG;
+    btn.setAttribute("aria-label", "Starting microphone");
+    btn.title = "Starting microphone";
+  } else if (next === "transcribing") {
+    btn.innerHTML = MIC_ICON_SVG;
+    btn.setAttribute("aria-label", "Transcribing");
+    btn.title = "Transcribing";
+  } else {
+    btn.innerHTML = MIC_ICON_SVG;
+    btn.setAttribute("aria-label", "Dictate");
+    btn.title = "Dictate into note";
+  }
+}
+
+function focusEditorEnd(target) {
+  if (!target || !target.isConnected) return;
+  target.focus?.();
+  if (typeof target.selectionStart === "number" && typeof target.value === "string") {
+    const end = target.value.length;
+    target.setSelectionRange(end, end);
+    return;
+  }
+  try {
+    const range = document.createRange();
+    range.selectNodeContents(target);
+    range.collapse(false);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+  } catch {}
+}
+
+function insertTranscriptIntoNote(text) {
+  const targetInfo = dictateTarget;
+  dictateTarget = null;
+  if (
+    targetInfo &&
+    state.activeNote?.editable &&
+    state.vditorReady &&
+    state.activeNote.path === targetInfo.notePath &&
+    state.mode === targetInfo.noteMode
+  ) {
+    const editorEl = getActiveEditorElement(targetInfo.noteMode);
+    if (editorEl) {
+      if (!restoreEditorSelection(targetInfo.selection)) {
+        focusEditorEnd(editorEl);
+      }
+      dispatchSyntheticPaste(editorEl, { text });
+      showToast("Inserted dictation");
+      return;
+    }
+  }
+  navigator.clipboard?.writeText(text).catch(() => {});
+  showToast(`Dictation copied (note changed): ${text.slice(0, 80)}`, { duration: 4000 });
+}
+
+const dictator = createDictationController({
+  onState: (next) => {
+    setDictateButtonState(next);
+    if (next === "listening") showToast("● Listening… tap mic again to stop", { duration: 60000 });
+    else if (next === "transcribing") showToast("Transcribing…", { duration: 60000 });
+  },
+  onTranscript: insertTranscriptIntoNote,
+  onError: (err) => {
+    dictateTarget = null;
+    showToast(`Dictation: ${err?.message || err}`, { duration: 3500 });
+  },
+});
+
 function wireEvents() {
   els.sidebarToggle.addEventListener("click", () => {
     setSidebarCollapsed(!els.app.classList.contains("sidebar-collapsed"));
@@ -1657,6 +1751,26 @@ function wireEvents() {
   els.sidebarBackdrop.addEventListener("click", () => setSidebarCollapsed(true));
   els.newNoteBtn.addEventListener("click", createNewNoteFlow);
   els.noteTitle.addEventListener("click", renameNoteFlow);
+  if (els.dictateBtn) {
+    els.dictateBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+    });
+    els.dictateBtn.addEventListener("click", () => {
+      if (dictator.getState() === "idle") {
+        if (!state.activeNote?.editable || !state.vditorReady) {
+          showToast("Open an editable note first");
+          return;
+        }
+        const editorEl = getActiveEditorElement(state.mode);
+        dictateTarget = {
+          notePath: state.activeNote.path,
+          noteMode: state.mode,
+          selection: saveEditorSelection(editorEl),
+        };
+      }
+      dictator.toggle();
+    });
+  }
   els.sendPiBtn.addEventListener("click", () => sendToPi());
 
   els.outlineToggle.addEventListener("click", () => {
