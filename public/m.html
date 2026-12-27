@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Notes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#14171d" media="(prefers-color-scheme: dark)" />
+  <link rel="manifest" href="./manifest-m.json" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icon-m-180.png" />
+  <title>Notes</title>
+  <link rel="stylesheet" href="./m.css" />
+</head>
+<body>
+  <div id="app" class="m-app">
+    <section id="list-view" class="m-view m-list-view" aria-label="Notes list">
+      <header class="m-header m-list-header">
+        <div class="m-search-row">
+          <div class="m-search-wrap">
+            <input id="search-input" type="search" placeholder="Search notes…" autocomplete="off" spellcheck="false" enterkeyhint="search" />
+            <button id="search-clear" class="m-icon-btn m-search-clear" type="button" aria-label="Clear search" hidden>×</button>
+          </div>
+          <button id="new-note-btn" class="m-btn m-btn-primary" type="button">+ New</button>
+        </div>
+        <div class="m-filter-row">
+          <button id="filter-wp" class="m-pill is-active" type="button" title="World-perspectives" aria-label="World-perspectives">WP</button>
+          <button id="filter-all" class="m-pill" type="button">All</button>
+          <select id="folder-select" class="m-select" aria-label="Folder filter">
+            <option value="">Folder…</option>
+          </select>
+          <select id="sort-select" class="m-select m-select-sort" aria-label="Sort order">
+            <option value="mtime">Recent</option>
+            <option value="name">Name</option>
+          </select>
+        </div>
+      </header>
+      <div id="note-count" class="m-note-count">Loading…</div>
+      <div id="list-banner" class="m-banner" hidden role="alert"></div>
+      <ul id="note-list" class="m-note-list" role="listbox" aria-label="Notes"></ul>
+    </section>
+
+    <section id="editor-view" class="m-view m-editor-view" aria-label="Note editor" hidden>
+      <header class="m-header m-editor-header">
+        <button id="back-btn" class="m-icon-btn m-back-btn" type="button" aria-label="Back to notes">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="15 18 9 12 15 6"></polyline>
+          </svg>
+        </button>
+        <div class="m-title-col">
+          <div id="note-title" class="m-note-title">Untitled</div>
+          <div class="m-status-row">
+            <span id="status-pill" class="m-status" data-state="idle">Ready</span>
+            <span id="note-folder" class="m-note-folder"></span>
+          </div>
+        </div>
+        <div class="m-menu-wrap">
+          <button id="menu-btn" class="m-icon-btn m-menu-btn" type="button" aria-label="More actions" aria-haspopup="true" aria-expanded="false">⋯</button>
+          <div id="menu-pop" class="m-menu-pop" hidden>
+            <button type="button" data-action="save-now">Save now</button>
+            <button type="button" data-action="full-editor">Full editor</button>
+            <button type="button" data-action="copy-path">Copy path</button>
+            <hr />
+            <button type="button" data-action="toggle-theme">Theme: <span id="theme-label">Auto</span></button>
+          </div>
+        </div>
+        <button id="dictate-btn" class="m-dictate-btn" type="button" aria-label="Dictate" title="Dictate into note">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="2" width="6" height="11" rx="3"></rect>
+            <path d="M5 10v1a7 7 0 0 0 14 0v-1"></path>
+            <line x1="12" y1="18" x2="12" y2="22"></line>
+            <line x1="8" y1="22" x2="16" y2="22"></line>
+          </svg>
+        </button>
+      </header>
+
+      <div id="editor-banner" class="m-banner" hidden role="alert">
+        <span id="editor-banner-text" class="m-banner-text"></span>
+        <div id="editor-banner-actions" class="m-banner-actions"></div>
+      </div>
+
+      <textarea id="note-editor" class="m-textarea" placeholder="Start typing or tap the mic…" autocapitalize="sentences" spellcheck="true"></textarea>
+    </section>
+
+    <div id="toast" class="m-toast" hidden role="status" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="./m.js"></script>
+</body>
+</html>
