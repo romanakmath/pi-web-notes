@@ -1079,6 +1079,51 @@ try {
   await ev("document.querySelector('.mode-btn[data-mode=\"ir\"]').click()");
   await sleep(500);
 
+  // Undo/redo with real key events: Vditor's built-in ⌘Z and ⌘Y, plus ⌘⇧Z (macOS redo) which
+  // Vditor 4 does not bind itself. Each edit waits > undoDelay (800ms) to reach the undo stack.
+  const redoRel = "World-perspectives/Redo.md";
+  writeFileSync(join(vaultDir, redoRel), "# Redo\n\nBase paragraph.\n", "utf8");
+  await ev(`window.__piWebNotes.openNote(${JSON.stringify(redoRel)}, { forceReload: true })`);
+  await sleep(600);
+  const pressLetter = async (modifiers, key, vk) => {
+    const base = { modifiers, key, code: `Key${key.toUpperCase()}`, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk };
+    await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...base });
+    await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...base });
+  };
+  await ev(`(() => {
+    const root = document.querySelector('.vditor-ir pre.vditor-reset');
+    const p = [...root.querySelectorAll('p')].find(el => el.textContent.includes('Base paragraph'));
+    if (!p) throw new Error('missing Redo paragraph');
+    root.focus();
+    const r = document.createRange();
+    r.selectNodeContents(p);
+    r.collapse(false);
+    const s = window.getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+  })()`);
+  await cdp("Input.insertText", { text: " FIRST" });
+  await sleep(1000);
+  await cdp("Input.insertText", { text: " SECOND" });
+  await sleep(1000);
+  await pressLetter(4, "z", 90); // ⌘Z
+  await sleep(300);
+  const rdAfterUndo = await ev("window.__piWebNotes.getValue()");
+  assert.ok(rdAfterUndo.includes("FIRST") && !rdAfterUndo.includes("SECOND"), `⌘Z did not undo: ${JSON.stringify(rdAfterUndo)}`);
+  await pressLetter(4, "y", 89); // ⌘Y must keep working
+  await sleep(300);
+  const rdAfterCmdY = await ev("window.__piWebNotes.getValue()");
+  assert.ok(rdAfterCmdY.includes("SECOND"), `⌘Y did not redo: ${JSON.stringify(rdAfterCmdY)}`);
+  await pressLetter(4, "z", 90);
+  await sleep(300);
+  const rdAfterUndo2 = await ev("window.__piWebNotes.getValue()");
+  assert.ok(!rdAfterUndo2.includes("SECOND"), `second ⌘Z did not undo: ${JSON.stringify(rdAfterUndo2)}`);
+  await pressLetter(12, "Z", 90); // ⌘⇧Z = Meta(4) + Shift(8)
+  await sleep(300);
+  const rdAfterCmdShiftZ = await ev("window.__piWebNotes.getValue()");
+  assert.ok(rdAfterCmdShiftZ.includes("SECOND"), `⌘⇧Z did not redo: ${JSON.stringify(rdAfterCmdShiftZ)}`);
+  console.log("PASS  IR ⌘Z undo, ⌘Y redo, ⌘⇧Z redo");
+
   // Cross-frame parent harness: pi-notes:ready + pi-notes:open -> pi-notes:open-result.
   const harnessSrc = `${baseUrl}/?note=${encodeURIComponent(linesRel)}&lines=11-12`;
   await cdp("Page.navigate", { url: `${mockPiWebUrl}/harness?src=${encodeURIComponent(harnessSrc)}` });

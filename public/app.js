@@ -329,6 +329,17 @@ function buildVditor(mode) {
           },
         ],
       },
+      // Vditor binds redo only to ⌘Y / Ctrl+Y; add the conventional ⌘⇧Z / Ctrl+Shift+Z.
+      // Matched on `code` so it also works on non-Latin layouts (e.g. Russian) where `key` differs.
+      keydown(event) {
+        if (
+          !event.isComposing && event.shiftKey && !event.altKey &&
+          (event.metaKey !== event.ctrlKey) && event.code === "KeyZ"
+        ) {
+          event.preventDefault();
+          v.vditor?.undo?.redo(v.vditor);
+        }
+      },
       input() {
         if (state.loadingNote || !state.activeNote) return;
         state.lineMapExact = false;
