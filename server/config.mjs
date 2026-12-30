@@ -40,7 +40,7 @@ export const NOTE_EXTENSIONS = new Set([".md", ".markdown", ".txt"]);
 
 /**
  * Parses NOTES_VAULTS / overrides.extraVaults entries: comma-separated
- * `id=/abs/path` or `/abs/path` (id defaults to the folder's basename).
+ * `/abs/path` (id defaults to the folder's basename) or `id=/abs/path`.
  * Ids must be filename-safe — they become the path prefix that routes a
  * request to this vault and the top-level folder name shown in the UI.
  */
@@ -58,7 +58,8 @@ export function parseVaultsSpec(raw) {
       root = entry.slice(eq + 1).trim();
     }
     if (!root) continue;
-    if (!id) id = basename(root);
+    const resolvedRoot = resolve(root);
+    if (!id) id = basename(resolvedRoot);
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) {
       throw new Error(`invalid vault id "${id}" (use letters, digits, dot, dash, underscore)`);
     }
@@ -66,7 +67,7 @@ export function parseVaultsSpec(raw) {
       throw new Error(`duplicate vault id "${id}"`);
     }
     seenIds.add(id);
-    out.push({ id, root: resolve(root) });
+    out.push({ id, root: resolvedRoot });
   }
   return out;
 }

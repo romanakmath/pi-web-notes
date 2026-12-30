@@ -109,7 +109,7 @@ test("normalizeOpenRequest maps absPath in extra vault roots to prefixed relPath
     ...cfg,
     roots: [
       { id: null, root: "/Users/roman/Notes" },
-      { id: "pmov", root: "/Users/roman/Dropbox/Code/philosophical-movements" },
+      { id: "philosophical-movements", root: "/Users/roman/Dropbox/Code/philosophical-movements" },
     ],
   };
   const primary = normalizeOpenRequest({ absPath: "/Users/roman/Notes/20 - Areas/AI tools.md" }, multiCfg);
@@ -118,7 +118,7 @@ test("normalizeOpenRequest maps absPath in extra vault roots to prefixed relPath
 
   const extra = normalizeOpenRequest({ absPath: "/Users/roman/Dropbox/Code/philosophical-movements/Overview_Philosophy.md" }, multiCfg);
   assert.equal(extra.ok, true);
-  assert.equal(extra.relPath, "pmov/Overview_Philosophy.md");
+  assert.equal(extra.relPath, "philosophical-movements/Overview_Philosophy.md");
 
   const outside = normalizeOpenRequest({ absPath: "/Users/roman/Elsewhere/x.md" }, multiCfg);
   assert.equal(outside.ok, false);

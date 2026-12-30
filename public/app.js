@@ -845,10 +845,10 @@ async function createNewNoteFlow() {
   const defaultDir = state.filterFolder && state.filterFolder !== "all" && state.filterFolder !== "(root)"
     ? `${state.filterFolder}/`
     : "World-perspectives/";
-  const hasExtras = (state.config?.roots || []).some((r) => r.id);
+  const extraIds = (state.config?.roots || []).filter((r) => r.id).map((r) => r.id);
   const input = window.prompt(
-    hasExtras
-      ? "New note path (vault-relative; extra vaults need their id prefix, e.g. pmov/):"
+    extraIds.length
+      ? `New note path (vault-relative; extra vaults use their folder prefix, e.g. ${extraIds[0]}/):`
       : "New note path (relative to ~/Notes):",
     `${defaultDir}Untitled.md`,
   );
@@ -869,7 +869,7 @@ async function renameNoteFlow() {
   const hasExtras = (state.config?.roots || []).some((r) => r.id);
   const next = window.prompt(
     hasExtras
-      ? "Rename / move note (vault-relative; extra vaults use their id prefix):"
+      ? "Rename / move note (vault-relative; extra vaults use their folder prefix):"
       : "Rename / move note (relative to ~/Notes):",
     state.activeNote.displayPath,
   );

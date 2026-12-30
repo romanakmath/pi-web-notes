@@ -136,6 +136,7 @@ export function createNotesServer(overrides = {}) {
       ...result,
       path: `${entry.id}/${result.path}`,
       ...(result.displayPath ? { displayPath: `${entry.id}/${result.displayPath}` } : {}),
+      ...(result.from ? { from: `${entry.id}/${result.from}` } : {}),
     };
   }
 
@@ -234,7 +235,16 @@ export function createNotesServer(overrides = {}) {
     const results = [];
     for (const e of vaultEntries) {
       const { results: part } = e.vault.searchNotes(query, { includeHidden, limit: limit * vaultEntries.length });
-      results.push(...(e.id ? part.map((r) => ({ ...r, path: `${e.id}/${r.path}`, displayPath: `${e.id}/${r.displayPath}` })) : part));
+      results.push(
+        ...(e.id
+          ? part.map((r) => ({
+              ...r,
+              path: `${e.id}/${r.path}`,
+              displayPath: `${e.id}/${r.displayPath}`,
+              folder: r.folder === "(root)" ? e.id : `${e.id}/${r.folder}`,
+            }))
+          : part),
+      );
     }
     results.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
     return { results: results.slice(0, limit) };
