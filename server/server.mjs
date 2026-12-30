@@ -1,6 +1,6 @@
 import http from "node:http";
-import { readFileSync, existsSync, statSync, watch } from "node:fs";
-import { join, resolve, dirname, extname, relative } from "node:path";
+import { readFileSync, existsSync, statSync, watch, realpathSync } from "node:fs";
+import { join, resolve, dirname, extname, relative, isAbsolute } from "node:path";
 import {
   PUBLIC_DIR,
   VDITOR_DIST,
@@ -87,7 +87,159 @@ function isAllowedVditorPath(rel) {
 
 export function createNotesServer(overrides = {}) {
   const config = loadConfig(overrides);
-  const vault = createVault(config.vaultRoot);
+  const primaryVault = createVault(config.vaultRoot);
+
+  /** @type {{ id: string|null, vault: ReturnType<typeof createVault>, root: string }[]} */
+  const vaultEntries = [{ id: null, vault: primaryVault, root: primaryVault.rootReal }];
+  for (const spec of config.extraVaults) {
+    let rootReal;
+    try {
+      rootReal = realpathSync(spec.root);
+    } catch {
+      throw new Error(`[pi-web-notes] extra vault root not found: ${spec.root}`);
+    }
+    if (!statSync(rootReal).isDirectory()) {
+      throw new Error(`[pi-web-notes] extra vault root is not a directory: ${rootReal}`);
+    }
+    for (const e of vaultEntries) {
+      const overlaps = (a, b) => a === b || relative(b, a) === "" || (!relative(a, b).startsWith("..") && !isAbsolute(relative(a, b)));
+      if (overlaps(rootReal, e.root) || overlaps(e.root, rootReal)) {
+        throw new Error(`[pi-web-notes] vault roots must not nest: ${rootReal} overlaps ${e.root}`);
+      }
+    }
+    if (existsSync(join(primaryVault.rootReal, spec.id))) {
+      throw new Error(`[pi-web-notes] vault id "${spec.id}" shadows a top-level entry in the primary vault`);
+    }
+    vaultEntries.push({ id: spec.id, vault: createVault(rootReal), root: rootReal });
+  }
+  const vault = primaryVault;
+  const extraEntries = vaultEntries.filter((e) => e.id !== null);
+
+  /** Routes a UI path (`<id>/<rel>` for extra vaults, bare `<rel>` for the primary) to its vault. */
+  function routeVault(p) {
+    const str = String(p ?? "");
+    const slash = str.indexOf("/");
+    const head = slash >= 0 ? str.slice(0, slash) : str;
+    const entry = extraEntries.find((e) => e.id === head);
+    if (entry) {
+      if (slash < 0 || slash === str.length - 1) throw new VaultError(400, "path is required");
+      return { entry, rel: str.slice(slash + 1) };
+    }
+    return { entry: vaultEntries[0], rel: str };
+  }
+
+  // Invariant: every `path` crossing the API boundary is UI-relative — prefixed with
+  // `<id>/` for extra vaults, bare for the primary. Helpers translate at the boundary.
+  function withVaultPrefix(entry, result) {
+    if (!entry.id || !result?.path) return result;
+    return {
+      ...result,
+      path: `${entry.id}/${result.path}`,
+      ...(result.displayPath ? { displayPath: `${entry.id}/${result.displayPath}` } : {}),
+    };
+  }
+
+  function routedRead(path) {
+    const { entry, rel } = routeVault(path);
+    return withVaultPrefix(entry, entry.vault.readNote(rel));
+  }
+
+  async function routedWrite(path, content, baseSha256, opts = {}) {
+    const { entry, rel } = routeVault(path);
+    return withVaultPrefix(entry, await entry.vault.writeNote(rel, content, baseSha256, opts));
+  }
+
+  async function routedCreate(path, content) {
+    const { entry, rel } = routeVault(path);
+    return withVaultPrefix(entry, await entry.vault.createNote(rel, content));
+  }
+
+  function routedAsset(notePath, ref) {
+    const { entry, rel } = routeVault(notePath);
+    return entry.vault.resolveAsset(rel, ref);
+  }
+
+  // ---- merged (cross-vault) aggregate views ----
+
+  function prefixEntry(id, n) {
+    const displayPath = `${id}/${n.displayPath}`;
+    const slash = displayPath.lastIndexOf("/");
+    return {
+      ...n,
+      path: `${id}/${n.path}`,
+      displayPath,
+      folder: slash >= 0 ? displayPath.slice(0, slash) : id,
+      topFolder: id,
+    };
+  }
+
+  function sortMerged(notes, sort) {
+    if (sort === "name") {
+      notes.sort((a, b) => a.displayPath.localeCompare(b.displayPath, undefined, { sensitivity: "base" }));
+    } else {
+      notes.sort((a, b) => b.mtimeMs - a.mtimeMs || a.displayPath.localeCompare(b.displayPath));
+    }
+  }
+
+  function listAllNotes({ includeHidden = false, folder = "", sort = "mtime" } = {}) {
+    const all = [];
+    for (const e of vaultEntries) {
+      const { notes } = e.vault.listNotes({ includeHidden, folder: "" });
+      all.push(...(e.id ? notes.map((n) => prefixEntry(e.id, n)) : notes));
+    }
+    let filtered = all;
+    if (folder && folder !== "all") {
+      const normFolder = folder.normalize("NFC");
+      filtered = all.filter((n) => {
+        const dp = n.displayPath;
+        const slash = dp.lastIndexOf("/");
+        return normFolder === "(root)" ? slash < 0 : dp === normFolder || dp.startsWith(normFolder + "/");
+      });
+    }
+    sortMerged(filtered, sort);
+    const folders = new Set(all.map((n) => n.topFolder));
+    const sortedFolders = [...folders].sort((a, b) => {
+      if (a === "World-perspectives") return -1;
+      if (b === "World-perspectives") return 1;
+      if (a === "(root)") return 1;
+      if (b === "(root)") return -1;
+      return a.localeCompare(b);
+    });
+    return { notes: filtered, folders: sortedFolders };
+  }
+
+  function buildAllManifest({ includeHidden = false } = {}) {
+    const entries = [];
+    for (const e of vaultEntries) {
+      const { entries: part } = e.vault.buildManifest({ includeHidden });
+      entries.push(...(e.id ? part.map((n) => prefixEntry(e.id, n)) : part));
+    }
+    entries.sort((a, b) => a.displayPath.localeCompare(b.displayPath));
+    return { generatedAt: Date.now(), count: entries.length, entries };
+  }
+
+  function listAllTags({ includeHidden = false } = {}) {
+    const counts = new Map();
+    for (const e of vaultEntries) {
+      for (const { tag, count } of e.vault.listTags({ includeHidden })) {
+        counts.set(tag, (counts.get(tag) || 0) + count);
+      }
+    }
+    return [...counts.entries()]
+      .map(([tag, count]) => ({ tag, count }))
+      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+  }
+
+  function searchAllNotes(query, { includeHidden = false, limit = 80 } = {}) {
+    const results = [];
+    for (const e of vaultEntries) {
+      const { results: part } = e.vault.searchNotes(query, { includeHidden, limit: limit * vaultEntries.length });
+      results.push(...(e.id ? part.map((r) => ({ ...r, path: `${e.id}/${r.path}`, displayPath: `${e.id}/${r.displayPath}` })) : part));
+    }
+    results.sort((a, b) => b.score - a.score || b.mtimeMs - a.mtimeMs);
+    return { results: results.slice(0, limit) };
+  }
+
   const piweb = createPiWebClient({
     baseUrl: config.piWebUrl,
     envFile: config.piWebEnvFile,
@@ -96,7 +248,7 @@ export function createNotesServer(overrides = {}) {
   });
   const fetchUrlTitle = overrides.urlTitleFetcher ?? createUrlTitleFetcher();
   const sseClients = new Set();
-  let watcher = null;
+  const watchers = [];
   let debounceTimer = null;
   const changedPaths = new Set();
 
@@ -111,28 +263,36 @@ export function createNotesServer(overrides = {}) {
     }
   }
 
+  function scheduleChange(rel) {
+    changedPaths.add(rel);
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      const paths = [...changedPaths];
+      changedPaths.clear();
+      debounceTimer = null;
+      broadcast("change", { paths, at: Date.now() });
+    }, 180);
+  }
+
   function startWatcher() {
     if (!config.watchVault) return;
-    try {
-      watcher = watch(vault.rootReal, { recursive: true }, (_eventType, filename) => {
-        if (!filename) return;
-        const rel = String(filename).replace(/\\/g, "/");
-        const segs = rel.split("/");
-        if (segs.some((s) => ALWAYS_EXCLUDED_NAMES.has(s) || s.startsWith(".pi-notes-tmp-"))) return;
-        changedPaths.add(rel);
-        if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {
-          const paths = [...changedPaths];
-          changedPaths.clear();
-          debounceTimer = null;
-          broadcast("change", { paths, at: Date.now() });
-        }, 180);
-      });
-      watcher.on("error", (err) => {
-        console.warn("[pi-web-notes] watcher error:", err.message);
-      });
-    } catch (err) {
-      console.warn("[pi-web-notes] recursive watch unavailable:", err.message);
+    for (const e of vaultEntries) {
+      try {
+        const w = watch(e.root, { recursive: true }, (_eventType, filename) => {
+          if (!filename) return;
+          let rel = String(filename).replace(/\\/g, "/");
+          if (e.id) rel = `${e.id}/${rel}`; // prefixed so clients match merged paths
+          const segs = rel.split("/");
+          if (segs.some((s) => ALWAYS_EXCLUDED_NAMES.has(s) || s.startsWith(".pi-notes-tmp-"))) return;
+          scheduleChange(rel);
+        });
+        w.on("error", (err) => {
+          console.warn("[pi-web-notes] watcher error:", err.message);
+        });
+        watchers.push(w);
+      } catch (err) {
+        console.warn("[pi-web-notes] recursive watch unavailable:", err.message);
+      }
     }
   }
 
@@ -250,7 +410,7 @@ export function createNotesServer(overrides = {}) {
     if (typeof body.baseSha256 !== "string" || !/^[0-9a-f]{64}$/.test(body.baseSha256)) {
       throw new VaultError(400, "baseSha256 must be a 64-char hex string");
     }
-    const note = vault.readNote(body.path);
+    const note = routedRead(body.path);
     if (!note.editable) {
       throw new VaultError(400, `note is read-only (${note.reason || "unsupported encoding"})`);
     }
@@ -278,6 +438,7 @@ export function createNotesServer(overrides = {}) {
           200,
           {
             vaultRoot: vault.rootReal,
+            roots: vaultEntries.map((e) => ({ id: e.id, root: e.root, primary: e.id === null })),
             vditorVersion: config.vditorVersion,
             luteVersion: config.luteVersion,
             excluded: [...ALWAYS_EXCLUDED_NAMES],
@@ -304,28 +465,28 @@ export function createNotesServer(overrides = {}) {
         const includeHidden = url.searchParams.get("includeHidden") === "1";
         const folder = url.searchParams.get("folder") || "";
         const sort = url.searchParams.get("sort") === "name" ? "name" : "mtime";
-        return sendJson(res, 200, vault.listNotes({ includeHidden, folder, sort }), sec);
+        return sendJson(res, 200, listAllNotes({ includeHidden, folder, sort }), sec);
       }
 
       if (method === "GET" && pathname === "/api/manifest") {
         const includeHidden = url.searchParams.get("includeHidden") === "1";
-        return sendJson(res, 200, vault.buildManifest({ includeHidden }), sec);
+        return sendJson(res, 200, buildAllManifest({ includeHidden }), sec);
       }
 
       if (method === "GET" && pathname === "/api/tags") {
         const includeHidden = url.searchParams.get("includeHidden") === "1";
-        return sendJson(res, 200, { tags: vault.listTags({ includeHidden }) }, sec);
+        return sendJson(res, 200, { tags: listAllTags({ includeHidden }) }, sec);
       }
 
       if (method === "GET" && pathname === "/api/search") {
         const q = url.searchParams.get("q") || "";
         const includeHidden = url.searchParams.get("includeHidden") === "1";
-        return sendJson(res, 200, vault.searchNotes(q, { includeHidden }), sec);
+        return sendJson(res, 200, searchAllNotes(q, { includeHidden }), sec);
       }
 
       if (method === "GET" && pathname === "/api/note") {
         const p = url.searchParams.get("path") || "";
-        return sendJson(res, 200, vault.readNote(p), sec);
+        return sendJson(res, 200, routedRead(p), sec);
       }
 
       if (method === "POST" && pathname === "/api/note") {
@@ -334,7 +495,7 @@ export function createNotesServer(overrides = {}) {
           throw new VaultError(415, "Content-Type must be application/json");
         }
         const body = await readJsonBody(req);
-        const result = await vault.writeNote(body.path, body.content, body.baseSha256, { force: body.force === true });
+        const result = await routedWrite(body.path, body.content, body.baseSha256, { force: body.force === true });
         return sendJson(res, 200, result, sec);
       }
 
@@ -344,7 +505,7 @@ export function createNotesServer(overrides = {}) {
           throw new VaultError(415, "Content-Type must be application/json");
         }
         const body = await readJsonBody(req);
-        const result = await vault.createNote(body.path, body.content ?? "");
+        const result = await routedCreate(body.path, body.content ?? "");
         return sendJson(res, 201, result, sec);
       }
 
@@ -354,8 +515,13 @@ export function createNotesServer(overrides = {}) {
           throw new VaultError(415, "Content-Type must be application/json");
         }
         const body = await readJsonBody(req);
-        const result = await vault.renameNote(body.from, body.to);
-        return sendJson(res, 200, result, sec);
+        const fromRoute = routeVault(body.from);
+        const toRoute = routeVault(body.to);
+        if (fromRoute.entry !== toRoute.entry) {
+          throw new VaultError(400, "cannot move notes between vaults");
+        }
+        const result = await fromRoute.entry.vault.renameNote(fromRoute.rel, toRoute.rel);
+        return sendJson(res, 200, withVaultPrefix(fromRoute.entry, result), sec);
       }
 
       if (method === "POST" && pathname === "/api/note/merge") {
@@ -392,7 +558,7 @@ export function createNotesServer(overrides = {}) {
         let noteError = null;
         let saved = null;
         try {
-          saved = await vault.writeNote(note.path, updatedContent, note.sha256);
+          saved = await routedWrite(note.path, updatedContent, note.sha256);
           noteUpdated = true;
         } catch (err) {
           noteError = err instanceof VaultError ? err.message : "failed to update note after sending";
@@ -465,7 +631,7 @@ export function createNotesServer(overrides = {}) {
         if (acceptedSpans.length > 0) {
           updatedContent = removeSectionsLines(note.content, acceptedSpans);
           try {
-            saved = await vault.writeNote(note.path, updatedContent, note.sha256);
+            saved = await routedWrite(note.path, updatedContent, note.sha256);
             noteUpdated = true;
           } catch (err) {
             noteError = err instanceof VaultError ? err.message : "failed to update note after sending";
@@ -512,7 +678,7 @@ export function createNotesServer(overrides = {}) {
         // Read the archive before touching anything; a stale or read-only archive aborts with the note untouched.
         let existing = null;
         try {
-          existing = vault.readNote(archivePath);
+          existing = routedRead(archivePath);
         } catch (err) {
           if (!(err instanceof VaultError) || err.status !== 404) throw err;
         }
@@ -541,8 +707,8 @@ export function createNotesServer(overrides = {}) {
         let archiveSaved;
         try {
           archiveSaved = existing
-            ? await vault.writeNote(archivePath, archiveContent, existing.sha256)
-            : await vault.createNote(archivePath, archiveContent);
+            ? await routedWrite(archivePath, archiveContent, existing.sha256)
+            : await routedCreate(archivePath, archiveContent);
         } catch (err) {
           if (err instanceof VaultError) err.extra = { ...err.extra, file: "archive" };
           throw err;
@@ -551,10 +717,10 @@ export function createNotesServer(overrides = {}) {
         const updatedContent = removeTaskBlocks(note.content, found.blocks);
         let saved;
         try {
-          saved = await vault.writeNote(note.path, updatedContent, note.sha256);
+          saved = await routedWrite(note.path, updatedContent, note.sha256);
         } catch (err) {
           try {
-            await vault.writeNote(archivePath, existing ? existing.content : `${ARCHIVE_TITLE}\n\n`, archiveSaved.sha256);
+            await routedWrite(archivePath, existing ? existing.content : `${ARCHIVE_TITLE}\n\n`, archiveSaved.sha256);
           } catch (rollbackErr) {
             console.warn("[pi-web-notes] archive rollback failed:", rollbackErr.message);
           }
@@ -593,7 +759,7 @@ export function createNotesServer(overrides = {}) {
       if (method === "GET" && pathname === "/api/asset") {
         const note = url.searchParams.get("note") || "";
         const ref = url.searchParams.get("ref") || "";
-        const asset = vault.resolveAsset(note, ref);
+        const asset = routedAsset(note, ref);
         res.writeHead(200, {
           "Content-Type": MIME[asset.ext] || "application/octet-stream",
           "Cache-Control": "private, max-age=300",
@@ -700,6 +866,7 @@ export function createNotesServer(overrides = {}) {
   return {
     config,
     vault,
+    vaults: vaultEntries,
     server,
     listen: () =>
       new Promise((res, rej) => {
@@ -717,7 +884,9 @@ export function createNotesServer(overrides = {}) {
           try { c.end(); } catch {}
         }
         sseClients.clear();
-        try { watcher?.close(); } catch {}
+        for (const w of watchers) {
+          try { w.close(); } catch {}
+        }
         server.close(() => res());
       }),
   };

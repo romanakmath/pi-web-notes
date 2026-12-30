@@ -75,6 +75,14 @@ export function normalizeOpenRequest(msg, config) {
     return { ok: false, reason: "invalid", error: "invalid open request" };
   }
   const vaultRoot = typeof config?.vaultRoot === "string" ? config.vaultRoot.replace(/\/+$/, "") : "";
+  const roots =
+    Array.isArray(config?.roots) && config.roots.length > 0
+      ? config.roots
+          .map((r) => ({ id: r?.id ?? null, root: String(r?.root ?? "").replace(/\/+$/, "") }))
+          .filter((r) => r.root)
+      : vaultRoot
+        ? [{ id: null, root: vaultRoot }]
+        : [];
   const excluded = new Set(config?.excluded || []);
   const exts = new Set((config?.noteExtensions || [".md", ".markdown", ".txt"]).map((e) => e.toLowerCase()));
 
@@ -86,10 +94,12 @@ export function normalizeOpenRequest(msg, config) {
     if (abs.includes("\0") || abs.includes("\\")) {
       return { ok: false, reason: "invalid", error: "invalid path" };
     }
-    if (!vaultRoot || !abs.startsWith(`${vaultRoot}/`)) {
+    const match = roots.find((r) => abs.startsWith(`${r.root}/`));
+    if (!match) {
       return { ok: false, reason: "outside-vault", error: "path is outside vault" };
     }
-    relPath = abs.slice(vaultRoot.length + 1);
+    const rest = abs.slice(match.root.length + 1);
+    relPath = match.id ? `${match.id}/${rest}` : rest;
   }
 
   if (!relPath || relPath.includes("\0") || relPath.includes("\\") || relPath.startsWith("/")) {

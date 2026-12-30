@@ -747,3 +747,134 @@ test("POST /api/url-title validates input, blocks private targets, and returns f
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("multi-vault: extra vaults route via id prefix, aggregates merge, primary paths unchanged", async () => {
+  const dir = makeVault();
+  const dir2 = mkdtempSync(join(tmpdir(), "pwn-srv-extra-"));
+  mkdirSync(join(dir2, "Value-Matrix"), { recursive: true });
+  writeFileSync(join(dir2, "README.md"), "# PMov\n\noverview\n", "utf8");
+  writeFileSync(join(dir2, "Value-Matrix/Ethics.md"), "# Ethics\n\ncontent\n", "utf8");
+  writeFileSync(join(dir2, "Value-Matrix/plot.png"), Buffer.from([137, 80, 78, 71]));
+  const app = createNotesServer({
+    port: 0,
+    vaultRoot: dir,
+    extraVaults: [{ id: "pmov", root: dir2 }],
+  });
+  const { port } = await app.listen();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    // Config exposes all roots; primary entry keeps the legacy vaultRoot field.
+    const cfg = await (await fetch(`${base}/api/config`)).json();
+    assert.deepEqual(cfg.roots, [
+      { id: null, root: realpathSync(dir), primary: true },
+      { id: "pmov", root: realpathSync(dir2), primary: false },
+    ]);
+
+    // Merged notes list: primary paths bare, extra vault prefixed; folders include the id.
+    const notes = await (await fetch(`${base}/api/notes`)).json();
+    const paths = notes.notes.map((n) => n.path);
+    assert.ok(paths.includes("World-perspectives/Alpha.md"));
+    assert.ok(paths.includes("pmov/README.md"));
+    assert.ok(paths.includes("pmov/Value-Matrix/Ethics.md"));
+    assert.ok(notes.folders.includes("pmov"));
+    const pmovNote = notes.notes.find((n) => n.path === "pmov/README.md");
+    assert.equal(pmovNote.topFolder, "pmov");
+    assert.equal(pmovNote.folder, "pmov");
+
+    // Folder filter works on prefixed paths.
+    const filtered = await (await fetch(`${base}/api/notes?folder=pmov/Value-Matrix`)).json();
+    assert.deepEqual(filtered.notes.map((n) => n.path), ["pmov/Value-Matrix/Ethics.md"]);
+
+    // Read + CAS write through the prefix.
+    const loaded = await (await fetch(`${base}/api/note?path=pmov/README.md`)).json();
+    assert.equal(loaded.title, "README");
+    assert.equal(loaded.path, "pmov/README.md"); // response paths round-trip UI-prefixed
+    const save = await fetch(`${base}/api/note`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: loaded.path, content: "# PMov\n\nedited\n", baseSha256: loaded.sha256 }),
+    });
+    assert.equal(save.status, 200);
+    assert.equal(readFileSync(join(dir2, "README.md"), "utf8"), "# PMov\n\nedited\n");
+
+    // Create + rename inside the extra vault; bare vault id is rejected.
+    const created = await fetch(`${base}/api/note/new`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "pmov/Value-Matrix/New.md", content: "# New\n" }),
+    });
+    assert.equal(created.status, 201);
+    assert.equal(readFileSync(join(dir2, "Value-Matrix/New.md"), "utf8"), "# New\n");
+    assert.equal((await fetch(`${base}/api/note?path=pmov`)).status, 400);
+    const crossRename = await fetch(`${base}/api/note/rename`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ from: "pmov/Value-Matrix/New.md", to: "World-perspectives/Moved.md" }),
+    });
+    assert.equal(crossRename.status, 400);
+
+    // Assets resolve inside the extra vault.
+    const asset = await fetch(`${base}/api/asset?note=pmov/Value-Matrix/Ethics.md&ref=plot.png`);
+    assert.equal(asset.status, 200);
+
+    // Manifest, tags, and search include prefixed extra entries.
+    const manifest = await (await fetch(`${base}/api/manifest`)).json();
+    assert.ok(manifest.entries.some((e) => e.path === "pmov/README.md"));
+    const tags = await (await fetch(`${base}/api/tags`)).json();
+    assert.ok(Array.isArray(tags.tags));
+    const search = await (await fetch(`${base}/api/search?q=edited`)).json();
+    assert.ok(search.results.some((r) => r.path === "pmov/README.md"));
+
+    // Task archive inside the extra vault stays in the extra vault.
+    const eth = await (await fetch(`${base}/api/note?path=pmov/Value-Matrix/Ethics.md`)).json();
+    const withTask = `${eth.content}\n- [x] done thing\n`;
+    const savedEth = await fetch(`${base}/api/note`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: eth.path, content: withTask, baseSha256: eth.sha256 }),
+    });
+    const savedJson = await savedEth.json();
+    const archive = await fetch(`${base}/api/tasks/archive`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: eth.path, baseSha256: savedJson.sha256, all: true }),
+    });
+    assert.equal(archive.status, 200);
+    assert.equal(existsSync(join(dir2, "Value-Matrix/Archived tasks.md")), true);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir2, { recursive: true, force: true });
+  }
+});
+
+test("multi-vault: rejects nested roots, primary shadowing, and unknown prefixes fall through", async () => {
+  const dir = makeVault();
+  const dir2 = mkdtempSync(join(tmpdir(), "pwn-srv-extra-"));
+  writeFileSync(join(dir2, "A.md"), "a", "utf8");
+  const dir3 = mkdtempSync(join(tmpdir(), "pwn-srv-extra-"));
+  // Nested root inside dir2 → startup error.
+  mkdirSync(join(dir2, "sub"), { recursive: true });
+  assert.throws(
+    () => createNotesServer({ port: 0, vaultRoot: dir, extraVaults: [{ id: "x", root: dir2 }, { id: "y", root: join(dir2, "sub") }] }),
+    /must not nest/,
+  );
+  // Id shadowing a top-level primary entry → startup error.
+  assert.throws(
+    () => createNotesServer({ port: 0, vaultRoot: dir, extraVaults: [{ id: "World-perspectives", root: dir2 }] }),
+    /shadows a top-level entry/,
+  );
+  // Known prefix resolves in the extra vault; unknown prefixes land in the primary vault (404, not 403).
+  const app = createNotesServer({ port: 0, vaultRoot: dir, extraVaults: [{ id: "pmov", root: dir2 }] });
+  const { port } = await app.listen();
+  try {
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/note?path=pmov/A.md`)).status, 200);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/note?path=nope/A.md`)).status, 404);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/note?path=World-perspectives/Alpha.md`)).status, 200);
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir2, { recursive: true, force: true });
+    rmSync(dir3, { recursive: true, force: true });
+  }
+});

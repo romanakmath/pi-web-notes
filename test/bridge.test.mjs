@@ -103,3 +103,29 @@ test("lineRangeToOffsets computes exact offsets and clamps past EOF", () => {
   assert.equal(lineRangeToOffsets(txt, { start: 99, end: 100 }).clamped, true);
   assert.equal(lineRangeToOffsets(txt, { start: 99, end: 100 }).startLine, 3);
 });
+
+test("normalizeOpenRequest maps absPath in extra vault roots to prefixed relPath", () => {
+  const multiCfg = {
+    ...cfg,
+    roots: [
+      { id: null, root: "/Users/roman/Notes" },
+      { id: "pmov", root: "/Users/roman/Dropbox/Code/philosophical-movements" },
+    ],
+  };
+  const primary = normalizeOpenRequest({ absPath: "/Users/roman/Notes/20 - Areas/AI tools.md" }, multiCfg);
+  assert.equal(primary.ok, true);
+  assert.equal(primary.relPath, "20 - Areas/AI tools.md");
+
+  const extra = normalizeOpenRequest({ absPath: "/Users/roman/Dropbox/Code/philosophical-movements/Overview_Philosophy.md" }, multiCfg);
+  assert.equal(extra.ok, true);
+  assert.equal(extra.relPath, "pmov/Overview_Philosophy.md");
+
+  const outside = normalizeOpenRequest({ absPath: "/Users/roman/Elsewhere/x.md" }, multiCfg);
+  assert.equal(outside.ok, false);
+  assert.equal(outside.reason, "outside-vault");
+
+  // Legacy config without roots still works via vaultRoot.
+  const legacy = normalizeOpenRequest({ absPath: "/Users/roman/Notes/a.md" }, cfg);
+  assert.equal(legacy.ok, true);
+  assert.equal(legacy.relPath, "a.md");
+});

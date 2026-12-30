@@ -11,6 +11,7 @@ Independent Vditor-based Markdown editor and vault browser for `~/Notes`, design
   - `POST /api/tasks/archive` — moves completed `- [x]` tasks into `Archived tasks.md` next to the note (archive written first, note second, so a failure can duplicate but never drop a task; `Undo` restores both files)
   - `POST /api/url-title` — SSRF-guarded page `<title>` fetcher (public http(s) only, manual redirects, pinned DNS, 3 s / 2 MiB caps, early stop at `</title>` or `</head>`) backing `⌘⇧V` smart paste; rich HTML paste delegates directly to Vditor/Lute's own `HTML2VditorIRDOM` / `HTML2VditorDOM` / `HTML2Md` pipeline
 - **Vault scope:** all of `~/Notes` except `.git/`, `pi-web-conversations/`, `.trash/`, `.DS_Store`. `Trash/`, `@Trash/`, and `.miaoyan-conflicts/` are hidden behind the **Trash / Conflicts** toggle. Note extensions: `.md`, `.markdown`, `.txt`.
+- **Extra vaults (`NOTES_VAULTS`):** additional directories beyond the primary vault, e.g. `NOTES_VAULTS=pmov=~/Dropbox/Code/philosophical-movements` (id optional; defaults to the folder's basename). Each extra vault appears as a top-level folder in the notes list; its notes are addressed as `<id>/<relPath>` everywhere (URLs, search, tags, offline cache, bridge), while primary-vault paths stay bare so existing links keep working. All vault APIs (CAS writes, 409 merge, assets, task archive, inquiry dispatch) work per vault; moving notes between vaults is rejected. Ids must be filename-safe and must not shadow a top-level entry of the primary vault; roots must not nest.
 - **Integration with pi-web:** lives in `~/Dropbox/Code/pi-web-improvement/overlays/notes-drawer/` (~160 lines: toggle button + resizable `<iframe>` drawer + `postMessage` composer insert bridge). Updating `@agegr/pi-web` never touches this repo.
 - **Layer 2 offline module (optional & removable):** `public/offline.js` + `public/sw.js` (off by default; toggle in `⋯ → Offline cache`). Uses a scoped Service Worker (cache-first only for `/vditor/dist/*`, network-first for app shell) plus one IndexedDB store (`notes` + `outbox`) synced via `GET /api/manifest` and `baseSha256`. Deleting `offline.js`, `sw.js`, and the import in `public/app.js` leaves Layer 1 intact.
 
@@ -38,7 +39,7 @@ bin/install-launchagent.sh     # installs & starts co.roman.pi-web-notes (:30142
 bin/tailscale-serve-notes.sh   # optional later: mounts /notes -> :30142 on Tailscale Serve
 ```
 
-Environment variables (optional): `NOTES_HOST` (`127.0.0.1`), `NOTES_PORT` (`30142`), `NOTES_VAULT` (`~/Notes`), `NOTES_ALLOWED_HOSTS` (comma-separated extra hosts, e.g. `box.example.ts.net` or `box.example.ts.net:8443` when Tailscale Serve uses a non-443 port — port is kept in `frame-ancestors`/`parentOrigins` and stripped for `Host` matching).
+Environment variables (optional): `NOTES_HOST` (`127.0.0.1`), `NOTES_PORT` (`30142`), `NOTES_VAULT` (`~/Notes`), `NOTES_VAULTS` (comma-separated `id=/path` extra vaults, see above), `NOTES_ALLOWED_HOSTS` (comma-separated extra hosts, e.g. `box.example.ts.net` or `box.example.ts.net:8443` when Tailscale Serve uses a non-443 port — port is kept in `frame-ancestors`/`parentOrigins` and stripped for `Host` matching).
 
 ## Linux / systemd
 
@@ -62,7 +63,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now pi-web-notes
 Each component owns the one thing it actually knows — never duplicate or re-derive via heuristics what an authoritative layer already has:
 
 - **`~/Dropbox/Code/lute`** owns Markdown parsing and Markdown-to-DOM line numbers (opt-in `SetHashtag`, `SetDate`, `SetSourceLine`). `pi-web-notes` never text-matches DOM blocks or runs a second Markdown parser to guess line numbers.
-- **`pi-web-notes`** owns vault boundaries (`vaultRoot`, `excluded`, `noteExtensions`, `parentOrigins`) and exposes them via `GET /api/config` (with CORS restricted to `frameAncestors`).
+- **`pi-web-notes`** owns vault boundaries (`vaultRoot`, extra `roots`, `excluded`, `noteExtensions`, `parentOrigins`) and exposes them via `GET /api/config` (with CORS restricted to `frameAncestors`).
 - **`pi-web-improvement`'s `notes-drawer`** is only a thin router from `pi-web` links into `pi-web-notes` — it loads config from `/api/config`, never duplicates vault rules, and never reads React internals.
 
 ## Opening notes by URL or bridge

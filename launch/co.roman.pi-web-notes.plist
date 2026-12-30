@@ -14,6 +14,8 @@
     <string>/Users/roman</string>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/Applications/Tailscale.app/Contents/MacOS:/usr/bin:/bin</string>
+    <key>NOTES_VAULTS</key>
+    <string>pmov=/Users/roman/Dropbox/Code/philosophical-movements</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>

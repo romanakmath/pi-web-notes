@@ -845,7 +845,13 @@ async function createNewNoteFlow() {
   const defaultDir = state.filterFolder && state.filterFolder !== "all" && state.filterFolder !== "(root)"
     ? `${state.filterFolder}/`
     : "World-perspectives/";
-  const input = window.prompt("New note path (relative to ~/Notes):", `${defaultDir}Untitled.md`);
+  const hasExtras = (state.config?.roots || []).some((r) => r.id);
+  const input = window.prompt(
+    hasExtras
+      ? "New note path (vault-relative; extra vaults need their id prefix, e.g. pmov/):"
+      : "New note path (relative to ~/Notes):",
+    `${defaultDir}Untitled.md`,
+  );
   if (!input) return;
   let rel = input.trim();
   if (!/\.(md|markdown|txt)$/i.test(rel)) rel += ".md";
@@ -860,7 +866,13 @@ async function createNewNoteFlow() {
 
 async function renameNoteFlow() {
   if (!state.activeNote) return;
-  const next = window.prompt("Rename / move note (relative to ~/Notes):", state.activeNote.displayPath);
+  const hasExtras = (state.config?.roots || []).some((r) => r.id);
+  const next = window.prompt(
+    hasExtras
+      ? "Rename / move note (vault-relative; extra vaults use their id prefix):"
+      : "Rename / move note (relative to ~/Notes):",
+    state.activeNote.displayPath,
+  );
   if (!next || next.trim() === state.activeNote.displayPath) return;
   try {
     if (state.dirty) await saveCurrentNote();

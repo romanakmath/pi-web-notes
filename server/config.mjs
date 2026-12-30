@@ -1,4 +1,4 @@
-import { resolve, dirname, join } from "node:path";
+import { resolve, dirname, join, basename } from "node:path";
 import { homedir } from "node:os";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -37,6 +37,39 @@ export const TOGGLE_HIDDEN_NAMES = new Set([
 ]);
 
 export const NOTE_EXTENSIONS = new Set([".md", ".markdown", ".txt"]);
+
+/**
+ * Parses NOTES_VAULTS / overrides.extraVaults entries: comma-separated
+ * `id=/abs/path` or `/abs/path` (id defaults to the folder's basename).
+ * Ids must be filename-safe — they become the path prefix that routes a
+ * request to this vault and the top-level folder name shown in the UI.
+ */
+export function parseVaultsSpec(raw) {
+  const out = [];
+  const seenIds = new Set();
+  for (const part of String(raw || "").split(",")) {
+    const entry = part.trim();
+    if (!entry) continue;
+    let id = null;
+    let root = entry;
+    const eq = entry.indexOf("=");
+    if (eq > 0) {
+      id = entry.slice(0, eq).trim();
+      root = entry.slice(eq + 1).trim();
+    }
+    if (!root) continue;
+    if (!id) id = basename(root);
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) {
+      throw new Error(`invalid vault id "${id}" (use letters, digits, dot, dash, underscore)`);
+    }
+    if (seenIds.has(id)) {
+      throw new Error(`duplicate vault id "${id}"`);
+    }
+    seenIds.add(id);
+    out.push({ id, root: resolve(root) });
+  }
+  return out;
+}
 export const ASSET_EXTENSIONS = new Set([
   ".png",
   ".jpg",
@@ -97,6 +130,8 @@ export function loadConfig(overrides = {}) {
     host: overrides.host ?? process.env.NOTES_HOST ?? "127.0.0.1",
     port: Number(overrides.port ?? process.env.NOTES_PORT ?? 30142),
     vaultRoot: resolve(overrides.vaultRoot ?? process.env.NOTES_VAULT ?? `${homedir()}/Notes`),
+    extraVaults:
+      overrides.extraVaults ?? parseVaultsSpec(overrides.vaultsSpec ?? process.env.NOTES_VAULTS ?? ""),
     allowedHosts: new Set(["127.0.0.1", "localhost", "::1", ...envHostnames, ...overrideHostnames]),
     frameAncestors,
     parentOrigins,
