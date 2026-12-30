@@ -21,10 +21,14 @@ import {
 } from "./paste.js";
 import {
   allowedParentOrigins,
+  extraVaultIds,
   formatLineRange,
   lineRangeToOffsets,
+  newNotePromptLabel,
   normalizeOpenRequest,
   parseLineRange,
+  primaryRootLabel,
+  renameNotePromptLabel,
   selectInnermostLineMatches,
 } from "./bridge.js";
 import { createDictationController } from "./dictate.js";
@@ -59,6 +63,7 @@ const els = {
   bannerText: $("banner-text"),
   bannerActions: $("banner-actions"),
   emptyState: $("empty-state"),
+  emptyStateMeta: $("empty-state-meta"),
   editorWrap: $("editor-wrap"),
   toast: $("toast"),
 };
@@ -845,13 +850,7 @@ async function createNewNoteFlow() {
   const defaultDir = state.filterFolder && state.filterFolder !== "all" && state.filterFolder !== "(root)"
     ? `${state.filterFolder}/`
     : "World-perspectives/";
-  const extraIds = (state.config?.roots || []).filter((r) => r.id).map((r) => r.id);
-  const input = window.prompt(
-    extraIds.length
-      ? `New note path (vault-relative; extra vaults use their folder prefix, e.g. ${extraIds[0]}/):`
-      : "New note path (relative to ~/Notes):",
-    `${defaultDir}Untitled.md`,
-  );
+  const input = window.prompt(newNotePromptLabel(state.config), `${defaultDir}Untitled.md`);
   if (!input) return;
   let rel = input.trim();
   if (!/\.(md|markdown|txt)$/i.test(rel)) rel += ".md";
@@ -866,11 +865,8 @@ async function createNewNoteFlow() {
 
 async function renameNoteFlow() {
   if (!state.activeNote) return;
-  const hasExtras = (state.config?.roots || []).some((r) => r.id);
   const next = window.prompt(
-    hasExtras
-      ? "Rename / move note (vault-relative; extra vaults use their folder prefix):"
-      : "Rename / move note (relative to ~/Notes):",
+    renameNotePromptLabel(state.config, state.activeNote.displayPath),
     state.activeNote.displayPath,
   );
   if (!next || next.trim() === state.activeNote.displayPath) return;
@@ -2038,6 +2034,30 @@ function wireEvents() {
 
 // ---------------- boot ----------------
 
+function renderEmptyStateMeta() {
+  const el = els.emptyStateMeta;
+  if (!el || !state.config) return;
+  const makeCode = (text) => {
+    const c = document.createElement("code");
+    c.textContent = text;
+    return c;
+  };
+  el.replaceChildren();
+  el.append("All of ", makeCode(primaryRootLabel(state.config)));
+  for (const id of extraVaultIds(state.config)) {
+    el.append(" + ", makeCode(id));
+  }
+  const visibleExcluded = (state.config.excluded || []).filter((name) => !name.startsWith("."));
+  if (visibleExcluded.length) {
+    el.append(" except ");
+    visibleExcluded.forEach((name, idx) => {
+      if (idx > 0) el.append(", ");
+      el.append(makeCode(`${name}/`));
+    });
+  }
+  el.append(". Trash & conflicts are behind the toggle.");
+}
+
 async function boot() {
   applyTheme();
   applyMobileToolbar();
@@ -2046,6 +2066,7 @@ async function boot() {
 
   try {
     state.config = await api.getConfig();
+    renderEmptyStateMeta();
   } catch (err) {
     showBanner(`Server unreachable: ${err.message}`);
   }

@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createNotesServer } from "../server/server.mjs";
-import { parseVaultsSpec } from "../server/config.mjs";
+import { parseVaultsSpec, loadVaultsFromConfigFile, validateVaultId } from "../server/config.mjs";
 
 function makeVault() {
   const dir = mkdtempSync(join(tmpdir(), "pwn-srv-test-"));
@@ -749,15 +749,90 @@ test("POST /api/url-title validates input, blocks private targets, and returns f
   }
 });
 
-test("parseVaultsSpec defaults id to resolved directory basename", () => {
+test("parseVaultsSpec uses POSIX delimiter, allows spaces/commas/Unicode, and enforces invariants", () => {
   assert.deepEqual(parseVaultsSpec("/tmp/philosophical-movements/"), [
     { id: "philosophical-movements", root: "/tmp/philosophical-movements" },
   ]);
-  assert.deepEqual(parseVaultsSpec("custom=/tmp/other, /tmp/philosophical-movements"), [
+  assert.deepEqual(parseVaultsSpec("custom=/tmp/other:/tmp/My Notes, 2026"), [
     { id: "custom", root: "/tmp/other" },
-    { id: "philosophical-movements", root: "/tmp/philosophical-movements" },
+    { id: "My Notes, 2026", root: "/tmp/My Notes, 2026" },
   ]);
-  assert.throws(() => parseVaultsSpec("/tmp/a, /tmp/b/a"), /duplicate vault id/);
+  // Bare path containing '=' must not be misread as an alias.
+  assert.deepEqual(parseVaultsSpec("/tmp/dir=1"), [{ id: "dir=1", root: "/tmp/dir=1" }]);
+  // NFD input is normalized to NFC.
+  assert.deepEqual(parseVaultsSpec(`/tmp/${"Bücher".normalize("NFD")}`), [
+    { id: "Bücher", root: `/tmp/${"Bücher".normalize("NFD")}` },
+  ]);
+  assert.throws(() => parseVaultsSpec("/tmp/Books:/tmp/other/books"), /duplicate vault id/);
+  assert.throws(() => parseVaultsSpec("/tmp/.hidden"), /start with "\."/);
+  assert.throws(() => parseVaultsSpec("/tmp/pi-web-conversations"), /reserved vault name/);
+  assert.throws(() => parseVaultsSpec("/tmp/all"), /reserved vault name/);
+  assert.throws(() => parseVaultsSpec("/tmp/(root)"), /reserved vault name/);
+  assert.throws(() => parseVaultsSpec("=/tmp/foo"), /missing alias/);
+  assert.throws(() => parseVaultsSpec("foo="), /missing path/);
+  assert.throws(() => validateVaultId("bad/name"), /path separators/);
+  assert.throws(() => validateVaultId("bad\0name"), /control characters/);
+});
+
+test("loadVaultsFromConfigFile loads JSON extraVaults and handles spaces/commas/Unicode end-to-end", async () => {
+  const dir = makeVault();
+  const extraParent = mkdtempSync(join(tmpdir(), "pwn-cfg-extra-"));
+  const fancyDir = join(extraParent, "My Notes, Bücher");
+  const aliasedDir = join(extraParent, "other");
+  mkdirSync(fancyDir, { recursive: true });
+  mkdirSync(aliasedDir, { recursive: true });
+  writeFileSync(join(fancyDir, "Hello.md"), "# Hello\n\nworld\n", "utf8");
+  writeFileSync(join(aliasedDir, "Two.md"), "# Two\n\nsecond\n", "utf8");
+
+  // Missing optional file returns []; missing required file throws.
+  const missingFile = join(extraParent, "missing.json");
+  assert.deepEqual(loadVaultsFromConfigFile(missingFile), []);
+  assert.throws(() => loadVaultsFromConfigFile(missingFile, { required: true }), /config file not found/);
+
+  const badJson = join(extraParent, "bad.json");
+  writeFileSync(badJson, "{not json", "utf8");
+  assert.throws(() => loadVaultsFromConfigFile(badJson, { required: true }), /invalid JSON/);
+
+  const badShape = join(extraParent, "bad-shape.json");
+  writeFileSync(badShape, JSON.stringify({ extraVaults: [123] }), "utf8");
+  assert.throws(() => loadVaultsFromConfigFile(badShape, { required: true }), /path string or/);
+
+  const cfgFile = join(extraParent, "pi-web-notes.json");
+  writeFileSync(
+    cfgFile,
+    JSON.stringify({
+      extraVaults: [
+        fancyDir,
+        { path: aliasedDir, name: "Custom Label" },
+      ],
+    }),
+    "utf8",
+  );
+
+  const app = createNotesServer({ port: 0, vaultRoot: dir, configFile: cfgFile });
+  const { port } = await app.listen();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const cfg = await (await fetch(`${base}/api/config`)).json();
+    assert.equal(cfg.displayRoot, cfg.vaultRoot);
+    assert.deepEqual(
+      cfg.roots.map((r) => r.id),
+      [null, "My Notes, Bücher", "Custom Label"],
+    );
+    const notes = await (await fetch(`${base}/api/notes`)).json();
+    assert.ok(notes.folders.includes("My Notes, Bücher"));
+    assert.ok(notes.folders.includes("Custom Label"));
+    // NFD-encoded folder prefix resolves cleanly to the NFC vault id.
+    const nfdPath = `${"My Notes, Bücher".normalize("NFD")}/Hello.md`;
+    const readRes = await fetch(`${base}/api/note?${new URLSearchParams({ path: nfdPath })}`);
+    assert.equal(readRes.status, 200);
+    const note = await readRes.json();
+    assert.equal(note.path, "My Notes, Bücher/Hello.md");
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(extraParent, { recursive: true, force: true });
+  }
 });
 
 test("multi-vault: extra vaults default to directory basename, aggregates merge, primary paths unchanged", async () => {

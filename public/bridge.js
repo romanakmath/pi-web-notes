@@ -66,6 +66,35 @@ function extOf(rel) {
   return dot > 0 ? base.slice(dot).toLowerCase() : "";
 }
 
+export function primaryRootLabel(config) {
+  return config?.displayRoot || config?.vaultRoot || "primary vault";
+}
+
+export function extraVaultIds(config) {
+  return (config?.roots || []).filter((r) => r?.id).map((r) => r.id);
+}
+
+export function newNotePromptLabel(config, { compact = false } = {}) {
+  const primary = primaryRootLabel(config);
+  const extras = extraVaultIds(config);
+  if (!extras.length) {
+    return compact ? `New note path (${primary}):` : `New note path (relative to ${primary}):`;
+  }
+  return compact
+    ? `New note path (${primary}, or ${extras[0]}/…):`
+    : `New note path (bare = ${primary}, or folder prefix like ${extras[0]}/):`;
+}
+
+export function renameNotePromptLabel(config, displayPath = "") {
+  const primary = primaryRootLabel(config);
+  const norm = String(displayPath || "").normalize("NFC");
+  const extraId = extraVaultIds(config).find((id) => norm === id || norm.startsWith(`${id}/`));
+  if (extraId) {
+    return `Rename / move inside ${extraId} (keep ${extraId}/ prefix):`;
+  }
+  return `Rename / move inside ${primary}:`;
+}
+
 /**
  * Validates and normalizes an inbound `pi-notes:open` message against the
  * server's authoritative `/api/config` (`vaultRoot`, `excluded`, `noteExtensions`).

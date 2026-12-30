@@ -1,6 +1,6 @@
-import { resolve, dirname, join, basename } from "node:path";
+import { resolve, dirname, join, basename, delimiter } from "node:path";
 import { homedir } from "node:os";
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
@@ -38,38 +38,153 @@ export const TOGGLE_HIDDEN_NAMES = new Set([
 
 export const NOTE_EXTENSIONS = new Set([".md", ".markdown", ".txt"]);
 
+const RESERVED_VAULT_IDS = new Set(["all", "(root)"]);
+const EXCLUDED_VAULT_IDS_FOLDED = new Set(
+  [...ALWAYS_EXCLUDED_NAMES, ...RESERVED_VAULT_IDS].map((s) => s.toLowerCase()),
+);
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_VAULT_ID_LEN = 128;
+
 /**
- * Parses NOTES_VAULTS / overrides.extraVaults entries: comma-separated
- * `/abs/path` (id defaults to the folder's basename) or `id=/abs/path`.
- * Ids must be filename-safe — they become the path prefix that routes a
- * request to this vault and the top-level folder name shown in the UI.
+ * Validates and NFC-normalizes an extra vault folder name/alias.
+ * Allows spaces and Unicode (matching primary-vault folders); rejects only
+ * path separators, hidden/dot prefixes, control chars, reserved sentinels,
+ * excluded names, and case-insensitive duplicates.
+ */
+export function validateVaultId(rawId, seenFolded = new Set()) {
+  const id = String(rawId ?? "").trim().normalize("NFC");
+  if (!id || id === "." || id === ".." || id.startsWith(".")) {
+    throw new Error(`invalid vault name "${rawId}" (must not be empty or start with ".")`);
+  }
+  if (id.includes("/") || id.includes("\\") || CONTROL_CHAR_RE.test(id)) {
+    throw new Error(`invalid vault name "${id}" (must not contain path separators or control characters)`);
+  }
+  if (id.length > MAX_VAULT_ID_LEN) {
+    throw new Error(`invalid vault name "${id}" (exceeds ${MAX_VAULT_ID_LEN} characters)`);
+  }
+  const folded = id.toLowerCase();
+  if (EXCLUDED_VAULT_IDS_FOLDED.has(folded)) {
+    throw new Error(`reserved vault name "${id}"`);
+  }
+  if (seenFolded.has(folded)) {
+    throw new Error(`duplicate vault id "${id}"`);
+  }
+  seenFolded.add(folded);
+  return id;
+}
+
+function normalizeVaultEntries(entries) {
+  if (!Array.isArray(entries)) {
+    throw new Error("extraVaults must be an array");
+  }
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < entries.length; i++) {
+    const item = entries[i];
+    if (!item || typeof item !== "object" || Array.isArray(item) || typeof item.root !== "string" || !item.root.trim()) {
+      throw new Error(`invalid extraVaults[${i}]: expected { id?, root }`);
+    }
+    const resolvedRoot = resolve(item.root.trim());
+    const id = validateVaultId(item.id ?? basename(resolvedRoot), seen);
+    out.push({ id, root: resolvedRoot });
+  }
+  return out;
+}
+
+/**
+ * Loads extra vaults from a JSON config file (`~/.pi/agent/pi-web-notes.json`
+ * by default): `{ "extraVaults": ["/abs/path", { "path": "/abs/path", "name": "optional" }] }`.
+ */
+export function loadVaultsFromConfigFile(filePath, { required = false } = {}) {
+  const full = resolve(filePath);
+  if (!existsSync(full)) {
+    if (required) {
+      throw new Error(`[pi-web-notes] config file not found: ${full}`);
+    }
+    return [];
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(full, "utf8"));
+  } catch (err) {
+    throw new Error(`[pi-web-notes] invalid JSON in config file ${full}: ${err.message}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`[pi-web-notes] config file ${full} must contain a JSON object`);
+  }
+  if (parsed.extraVaults === undefined) return [];
+  if (!Array.isArray(parsed.extraVaults)) {
+    throw new Error(`[pi-web-notes] "extraVaults" in ${full} must be an array`);
+  }
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < parsed.extraVaults.length; i++) {
+    const entry = parsed.extraVaults[i];
+    let rawPath;
+    let rawName = null;
+    if (typeof entry === "string") {
+      rawPath = entry.trim();
+    } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+      if (typeof entry.path !== "string" || !entry.path.trim()) {
+        throw new Error(`[pi-web-notes] extraVaults[${i}].path in ${full} must be a non-empty string`);
+      }
+      rawPath = entry.path.trim();
+      if (entry.name !== undefined && entry.name !== null) {
+        if (typeof entry.name !== "string" || !entry.name.trim()) {
+          throw new Error(`[pi-web-notes] extraVaults[${i}].name in ${full} must be a non-empty string`);
+        }
+        rawName = entry.name;
+      }
+    } else {
+      throw new Error(`[pi-web-notes] extraVaults[${i}] in ${full} must be a path string or { path, name? }`);
+    }
+    if (!rawPath) {
+      throw new Error(`[pi-web-notes] extraVaults[${i}] in ${full} must not be empty`);
+    }
+    const resolvedRoot = resolve(rawPath);
+    const id = validateVaultId(rawName ?? basename(resolvedRoot), seen);
+    out.push({ id, root: resolvedRoot });
+  }
+  return out;
+}
+
+/**
+ * Parses NOTES_VAULTS / overrides.vaultsSpec entries separated by `path.delimiter`
+ * (`:` on POSIX): `/abs/path` (name defaults to the folder's basename) or `alias=/abs/path`.
+ * Only treats `=` as an alias separator when no `/` precedes it.
  */
 export function parseVaultsSpec(raw) {
   const out = [];
   const seenIds = new Set();
-  for (const part of String(raw || "").split(",")) {
+  for (const part of String(raw || "").split(delimiter)) {
     const entry = part.trim();
     if (!entry) continue;
-    let id = null;
+    let rawId = null;
     let root = entry;
     const eq = entry.indexOf("=");
-    if (eq > 0) {
-      id = entry.slice(0, eq).trim();
+    if (eq === 0) {
+      throw new Error(`invalid vault entry "${entry}" (missing alias before "=")`);
+    }
+    if (eq > 0 && !entry.slice(0, eq).includes("/")) {
+      rawId = entry.slice(0, eq);
       root = entry.slice(eq + 1).trim();
+      if (!root) {
+        throw new Error(`invalid vault entry "${entry}" (missing path after "=")`);
+      }
     }
-    if (!root) continue;
     const resolvedRoot = resolve(root);
-    if (!id) id = basename(resolvedRoot);
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) {
-      throw new Error(`invalid vault id "${id}" (use letters, digits, dot, dash, underscore)`);
-    }
-    if (seenIds.has(id)) {
-      throw new Error(`duplicate vault id "${id}"`);
-    }
-    seenIds.add(id);
+    const id = validateVaultId(rawId ?? basename(resolvedRoot), seenIds);
     out.push({ id, root: resolvedRoot });
   }
   return out;
+}
+
+export function formatDisplayRoot(absPath) {
+  const home = homedir().replace(/\/+$/, "");
+  if (!home || typeof absPath !== "string") return String(absPath ?? "");
+  if (absPath === home) return "~";
+  if (absPath.startsWith(`${home}/`)) return `~${absPath.slice(home.length)}`;
+  return absPath;
 }
 export const ASSET_EXTENSIONS = new Set([
   ".png",
@@ -127,12 +242,27 @@ export function loadConfig(overrides = {}) {
   ];
   const parentOrigins = [...new Set(frameAncestors.filter((o) => o !== "'self'"))];
 
+  const explicitConfigFile = overrides.configFile ?? process.env.NOTES_CONFIG;
+  const configFile = resolve(explicitConfigFile ?? join(homedir(), ".pi/agent/pi-web-notes.json"));
+  let extraVaults;
+  if (overrides.extraVaults !== undefined) {
+    extraVaults = normalizeVaultEntries(overrides.extraVaults);
+  } else if (overrides.vaultsSpec !== undefined) {
+    extraVaults = parseVaultsSpec(overrides.vaultsSpec);
+  } else if (process.env.NOTES_VAULTS !== undefined) {
+    extraVaults = parseVaultsSpec(process.env.NOTES_VAULTS);
+  } else if (explicitConfigFile !== undefined || overrides.vaultRoot === undefined) {
+    extraVaults = loadVaultsFromConfigFile(configFile, { required: explicitConfigFile !== undefined });
+  } else {
+    extraVaults = [];
+  }
+
   return {
     host: overrides.host ?? process.env.NOTES_HOST ?? "127.0.0.1",
     port: Number(overrides.port ?? process.env.NOTES_PORT ?? 30142),
     vaultRoot: resolve(overrides.vaultRoot ?? process.env.NOTES_VAULT ?? `${homedir()}/Notes`),
-    extraVaults:
-      overrides.extraVaults ?? parseVaultsSpec(overrides.vaultsSpec ?? process.env.NOTES_VAULTS ?? ""),
+    configFile,
+    extraVaults,
     allowedHosts: new Set(["127.0.0.1", "localhost", "::1", ...envHostnames, ...overrideHostnames]),
     frameAncestors,
     parentOrigins,

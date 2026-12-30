@@ -11,7 +11,16 @@ Independent Vditor-based Markdown editor and vault browser for `~/Notes`, design
   - `POST /api/tasks/archive` — moves completed `- [x]` tasks into `Archived tasks.md` next to the note (archive written first, note second, so a failure can duplicate but never drop a task; `Undo` restores both files)
   - `POST /api/url-title` — SSRF-guarded page `<title>` fetcher (public http(s) only, manual redirects, pinned DNS, 3 s / 2 MiB caps, early stop at `</title>` or `</head>`) backing `⌘⇧V` smart paste; rich HTML paste delegates directly to Vditor/Lute's own `HTML2VditorIRDOM` / `HTML2VditorDOM` / `HTML2Md` pipeline
 - **Vault scope:** all of `~/Notes` except `.git/`, `pi-web-conversations/`, `.trash/`, `.DS_Store`. `Trash/`, `@Trash/`, and `.miaoyan-conflicts/` are hidden behind the **Trash / Conflicts** toggle. Note extensions: `.md`, `.markdown`, `.txt`.
-- **Extra vaults (`NOTES_VAULTS`):** additional directories beyond the primary vault, e.g. `NOTES_VAULTS=/abs/path/to/philosophical-movements` (comma-separated absolute paths; `~` is not expanded in LaunchAgent plists). Each extra vault's top-level folder name defaults to its directory basename; prefix with `alias=/abs/path` only when you need to disambiguate a collision. Its notes are addressed as `<folder>/<relPath>` everywhere (URLs, search, tags, offline cache, bridge), while primary-vault paths stay bare so existing links keep working. All vault APIs (CAS writes, 409 merge, assets, task archive, inquiry dispatch) work per vault; moving notes between vaults is rejected. Folder names/aliases must be filename-safe and must not shadow a top-level entry of the primary vault; roots must not nest.
+- **Extra vaults (`~/.pi/agent/pi-web-notes.json` or `NOTES_VAULTS`):** mount additional note directories beyond the primary vault without committing local paths to git. Create `~/.pi/agent/pi-web-notes.json` (JSON rather than YAML so the server stays zero-dependency with Node's built-in `JSON.parse`):
+  ```json
+  {
+    "extraVaults": [
+      "/abs/path/to/philosophical-movements",
+      { "path": "/abs/path/to/My Notes, 2026", "name": "Optional Alias" }
+    ]
+  }
+  ```
+  Each entry's top-level folder name defaults to its resolved directory basename; pass `"name"` (or `alias=/abs/path` in `NOTES_VAULTS`) only to disambiguate a collision. Use absolute paths (`~` is not expanded). Spaces, commas, and Unicode names are allowed (NFC-normalized); names that are empty, start with `.`, contain path separators or control chars, match excluded/reserved names (`pi-web-conversations`, `all`, `(root)`), duplicate case-insensitively, shadow a primary top-level entry, or nest inside another root are rejected. Notes are addressed as `<folder>/<relPath>` everywhere while primary-vault paths stay bare; moving notes between vaults is rejected. `NOTES_VAULTS` (separated by `:` on macOS/Linux, `;` on Windows) overrides the config file when set.
 - **Integration with pi-web:** lives in `~/Dropbox/Code/pi-web-improvement/overlays/notes-drawer/` (~160 lines: toggle button + resizable `<iframe>` drawer + `postMessage` composer insert bridge). Updating `@agegr/pi-web` never touches this repo.
 - **Layer 2 offline module (optional & removable):** `public/offline.js` + `public/sw.js` (off by default; toggle in `⋯ → Offline cache`). Uses a scoped Service Worker (cache-first only for `/vditor/dist/*`, network-first for app shell) plus one IndexedDB store (`notes` + `outbox`) synced via `GET /api/manifest` and `baseSha256`. Deleting `offline.js`, `sw.js`, and the import in `public/app.js` leaves Layer 1 intact.
 
@@ -39,7 +48,7 @@ bin/install-launchagent.sh     # installs & starts co.roman.pi-web-notes (:30142
 bin/tailscale-serve-notes.sh   # optional later: mounts /notes -> :30142 on Tailscale Serve
 ```
 
-Environment variables (optional): `NOTES_HOST` (`127.0.0.1`), `NOTES_PORT` (`30142`), `NOTES_VAULT` (`~/Notes`), `NOTES_VAULTS` (comma-separated `/abs/path` or `alias=/abs/path` extra vaults, see above), `NOTES_ALLOWED_HOSTS` (comma-separated extra hosts, e.g. `box.example.ts.net` or `box.example.ts.net:8443` when Tailscale Serve uses a non-443 port — port is kept in `frame-ancestors`/`parentOrigins` and stripped for `Host` matching).
+Environment variables (optional): `NOTES_HOST` (`127.0.0.1`), `NOTES_PORT` (`30142`), `NOTES_VAULT` (`~/Notes`), `NOTES_CONFIG` (`~/.pi/agent/pi-web-notes.json`), `NOTES_VAULTS` (`:`-separated `/abs/path` or `alias=/abs/path` override, see above), `NOTES_ALLOWED_HOSTS` (comma-separated extra hosts, e.g. `box.example.ts.net` or `box.example.ts.net:8443` when Tailscale Serve uses a non-443 port — port is kept in `frame-ancestors`/`parentOrigins` and stripped for `Host` matching).
 
 ## Linux / systemd
 

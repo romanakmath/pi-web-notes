@@ -4,8 +4,11 @@ import {
   allowedParentOrigins,
   formatLineRange,
   lineRangeToOffsets,
+  newNotePromptLabel,
   normalizeOpenRequest,
   parseLineRange,
+  primaryRootLabel,
+  renameNotePromptLabel,
   selectInnermostLineMatches,
 } from "../public/bridge.js";
 
@@ -128,4 +131,28 @@ test("normalizeOpenRequest maps absPath in extra vault roots to prefixed relPath
   const legacy = normalizeOpenRequest({ absPath: "/Users/roman/Notes/a.md" }, cfg);
   assert.equal(legacy.ok, true);
   assert.equal(legacy.relPath, "a.md");
+});
+
+test("prompt label helpers reflect displayRoot and active vault accurately", () => {
+  const singleCfg = { vaultRoot: "/srv/my-notes", displayRoot: "/srv/my-notes", roots: [{ id: null, root: "/srv/my-notes" }] };
+  assert.equal(primaryRootLabel(singleCfg), "/srv/my-notes");
+  assert.equal(newNotePromptLabel(singleCfg), "New note path (relative to /srv/my-notes):");
+  assert.equal(newNotePromptLabel(singleCfg, { compact: true }), "New note path (/srv/my-notes):");
+  assert.equal(renameNotePromptLabel(singleCfg, "World-perspectives/A.md"), "Rename / move inside /srv/my-notes:");
+
+  const multiCfg = {
+    vaultRoot: "/Users/roman/Notes",
+    displayRoot: "~/Notes",
+    roots: [
+      { id: null, root: "/Users/roman/Notes" },
+      { id: "My Notes, Bücher", root: "/Users/roman/Dropbox/Code/My Notes, Bücher" },
+    ],
+  };
+  assert.equal(newNotePromptLabel(multiCfg), "New note path (bare = ~/Notes, or folder prefix like My Notes, Bücher/):");
+  assert.equal(newNotePromptLabel(multiCfg, { compact: true }), "New note path (~/Notes, or My Notes, Bücher/…):");
+  assert.equal(
+    renameNotePromptLabel(multiCfg, `${"My Notes, Bücher".normalize("NFD")}/Hello.md`),
+    "Rename / move inside My Notes, Bücher (keep My Notes, Bücher/ prefix):",
+  );
+  assert.equal(renameNotePromptLabel(multiCfg, "World-perspectives/A.md"), "Rename / move inside ~/Notes:");
 });

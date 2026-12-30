@@ -1,4 +1,5 @@
 import * as api from "./api.js";
+import { newNotePromptLabel } from "./bridge.js";
 import { createDictationController } from "./dictate.js";
 
 const SAVE_DEBOUNCE_MS = 800;
@@ -46,6 +47,7 @@ const els = {
 };
 
 const state = {
+  config: null,
   view: "list", // "list" | "editor"
   filterFolder: "World-perspectives",
   sort: localStorage.getItem("pwn:sort") === "name" ? "name" : "mtime",
@@ -559,7 +561,7 @@ async function createNewNoteFlow() {
   const defaultDir = state.filterFolder && state.filterFolder !== "all" && state.filterFolder !== "(root)"
     ? `${state.filterFolder}/`
     : "World-perspectives/";
-  const input = window.prompt("New note path (relative to ~/Notes):", `${defaultDir}Untitled.md`);
+  const input = window.prompt(newNotePromptLabel(state.config, { compact: true }), `${defaultDir}Untitled.md`);
   if (!input) return;
   let rel = input.trim();
   if (!rel) return;
@@ -813,12 +815,13 @@ async function boot() {
     saveCurrentNote,
   };
 
+  const configPromise = api.getConfig().then((cfg) => { state.config = cfg; }).catch(() => {});
   const paramNote = new URLSearchParams(location.search).get("note");
   if (paramNote) {
-    await openNote(paramNote, { pushHistory: false, replaceHistory: true });
+    await Promise.all([configPromise, openNote(paramNote, { pushHistory: false, replaceHistory: true })]);
     refreshNotes();
   } else {
-    await refreshNotes();
+    await Promise.all([configPromise, refreshNotes()]);
   }
 }
 

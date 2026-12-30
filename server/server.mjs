@@ -8,6 +8,7 @@ import {
   VDITOR_ALLOW_PREFIXES,
   ALWAYS_EXCLUDED_NAMES,
   NOTE_EXTENSIONS,
+  formatDisplayRoot,
   loadConfig,
 } from "./config.mjs";
 import { createVault, VaultError } from "./vault.mjs";
@@ -119,7 +120,7 @@ export function createNotesServer(overrides = {}) {
   function routeVault(p) {
     const str = String(p ?? "");
     const slash = str.indexOf("/");
-    const head = slash >= 0 ? str.slice(0, slash) : str;
+    const head = (slash >= 0 ? str.slice(0, slash) : str).normalize("NFC");
     const entry = extraEntries.find((e) => e.id === head);
     if (entry) {
       if (slash < 0 || slash === str.length - 1) throw new VaultError(400, "path is required");
@@ -448,6 +449,7 @@ export function createNotesServer(overrides = {}) {
           200,
           {
             vaultRoot: vault.rootReal,
+            displayRoot: formatDisplayRoot(vault.rootReal),
             roots: vaultEntries.map((e) => ({ id: e.id, root: e.root, primary: e.id === null })),
             vditorVersion: config.vditorVersion,
             luteVersion: config.luteVersion,
