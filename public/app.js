@@ -100,6 +100,7 @@ const state = {
   bootPromise: null,
   vditor: null,
   vditorReady: false,
+  editPending: false, // an edit was made but Vditor has not recorded it on its undo stack yet
   imgObserver: null,
   sse: null,
 };
@@ -329,18 +330,26 @@ function buildVditor(mode) {
           },
         ],
       },
-      // Vditor binds redo only to ⌘Y / Ctrl+Y; add the conventional ⌘⇧Z / Ctrl+Shift+Z.
+      // Vditor records undo entries only on an 800ms debounce (undoDelay). An undo/redo key landing
+      // inside that window acts on a stale stack and the pending edit is dropped, so flush it first.
+      // Vditor binds redo only to ⌘Y / Ctrl+Y; ⌘⇧Z / Ctrl+Shift+Z is handled here.
       // Matched on `code` so it also works on non-Latin layouts (e.g. Russian) where `key` differs.
       keydown(event) {
-        if (
-          !event.isComposing && event.shiftKey && !event.altKey &&
-          (event.metaKey !== event.ctrlKey) && event.code === "KeyZ"
-        ) {
+        if (event.isComposing || event.altKey || event.metaKey === event.ctrlKey) return;
+        const shift = event.shiftKey;
+        const undoKey = event.code === "KeyZ" && !shift;
+        const redoShiftZ = event.code === "KeyZ" && shift;
+        const redoY = event.code === "KeyY" && !shift;
+        if (!undoKey && !redoShiftZ && !redoY) return;
+        flushPendingUndo(v.vditor);
+        if (redoShiftZ) {
           event.preventDefault();
           v.vditor?.undo?.redo(v.vditor);
         }
+        // ⌘Z and ⌘Y fall through to Vditor's own toolbar-hotkey handling.
       },
       input() {
+        state.editPending = false; // runs in the same tick as Vditor's addToUndoStack (one debounce)
         if (state.loadingNote || !state.activeNote) return;
         state.lineMapExact = false;
         clearLineHighlight();
@@ -365,6 +374,15 @@ function buildVditor(mode) {
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+// Vditor debounces undo recording (and our input() callback) by undoDelay = 800ms. An edit inside
+// that window is not on the undo stack yet, so an undo/redo key would run against a stale stack and
+// the edit would be lost. Record it first; addToUndoStack is a no-op when nothing changed.
+function flushPendingUndo(vditor) {
+  if (!vditor?.undo || !state.editPending) return;
+  vditor.undo.addToUndoStack(vditor);
+  state.editPending = false;
 }
 
 function applyOutlineVisibility() {
@@ -1840,6 +1858,8 @@ function wireEvents() {
     refreshNotes();
   });
 
+  // Raw DOM input fires on every edit at once (Vditor's own recording is debounced by 800ms).
+  $("editor").addEventListener("input", () => { state.editPending = true; }, true);
   els.searchInput.addEventListener("input", () => {
     const q = els.searchInput.value;
     els.searchClear.hidden = !q;

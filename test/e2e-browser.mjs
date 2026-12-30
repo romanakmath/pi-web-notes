@@ -187,7 +187,7 @@ try {
       m.error ? p.rej(new Error(m.error.message)) : p.res(m.result);
     } else if (m.method === "Network.requestWillBeSent") {
       const u = m.params.request.url;
-      if (!u.startsWith(baseUrl) && !u.startsWith(mockPiWebUrl) && !u.startsWith("data:") && !u.startsWith("blob:") && u !== "about:blank") external.push(u);
+      if (leavesMachine(u)) external.push(u);
     } else if (m.method === "Runtime.exceptionThrown") {
       exceptions.push(m.params.exceptionDetails.text + " " + (m.params.exceptionDetails.exception?.description || ""));
     } else if (m.method === "Runtime.consoleAPICalled" && m.params.type === "error") {
@@ -195,6 +195,17 @@ try {
     }
   };
   const cdp = (method, params = {}) => new Promise((res, rej) => { const id = ++seq; pending.set(id, { res, rej }); ws.send(JSON.stringify({ id, method, params })); });
+
+  // Privacy rule: every network request must stay on this machine. Deliberately a host-class rule
+  // (loopback only) instead of a URL allow-list: nothing to extend to hide a new destination, and a
+  // bypass means rewriting this predicate. The local speech-server probe (dictate.js,
+  // 127.0.0.1:31046/health) is loopback, so it passes without being listed.
+  const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
+  const leavesMachine = (u) => {
+    let url;
+    try { url = new URL(u); } catch { return true; } // unparsable -> fail closed
+    return (url.protocol === "http:" || url.protocol === "https:") && !LOOPBACK.has(url.hostname);
+  };
   const ev = async (expr) => {
     const r = await cdp("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.text + ": " + (r.exceptionDetails.exception?.description || ""));
@@ -1122,7 +1133,47 @@ try {
   await sleep(300);
   const rdAfterCmdShiftZ = await ev("window.__piWebNotes.getValue()");
   assert.ok(rdAfterCmdShiftZ.includes("SECOND"), `⌘⇧Z did not redo: ${JSON.stringify(rdAfterCmdShiftZ)}`);
-  console.log("PASS  IR ⌘Z undo, ⌘Y redo, ⌘⇧Z redo");
+
+  // ⌘Z inside Vditor's 800ms undoDelay must undo the pending edit alone (not the previous one).
+  await cdp("Input.insertText", { text: " THIRD" });
+  await sleep(100);
+  await pressLetter(4, "z", 90);
+  await sleep(300);
+  const rdFastUndo = await ev("window.__piWebNotes.getValue()");
+  assert.ok(rdFastUndo.includes("SECOND") && !rdFastUndo.includes("THIRD"), `fast ⌘Z undid the wrong edit: ${JSON.stringify(rdFastUndo)}`);
+  await pressLetter(12, "Z", 90);
+  await sleep(300);
+  const rdFastRedo = await ev("window.__piWebNotes.getValue()");
+  assert.ok(rdFastRedo.includes("THIRD"), `⌘⇧Z after fast ⌘Z did not redo: ${JSON.stringify(rdFastRedo)}`);
+  // Caret movement alone must not consume an undo step.
+  await sleep(1000);
+  for (let i = 0; i < 3; i++) {
+    const arrow = { key: "ArrowLeft", code: "ArrowLeft", windowsVirtualKeyCode: 37, nativeVirtualKeyCode: 37 };
+    await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...arrow });
+    await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...arrow });
+  }
+  await pressLetter(4, "z", 90);
+  await sleep(300);
+  const rdAfterCaretUndo = await ev("window.__piWebNotes.getValue()");
+  assert.ok(!rdAfterCaretUndo.includes("THIRD"), `⌘Z after a caret move needed two presses: ${JSON.stringify(rdAfterCaretUndo)}`);
+  // Typing after an undo invalidates redo: a fast ⌘⇧Z must neither jump back nor drop the new text.
+  await cdp("Input.insertText", { text: " FOURTH" });
+  await sleep(100);
+  await pressLetter(12, "Z", 90);
+  await sleep(300);
+  const rdAfterTypeRedo = await ev("window.__piWebNotes.getValue()");
+  assert.ok(rdAfterTypeRedo.includes("FOURTH") && !rdAfterTypeRedo.includes("THIRD"), `⌘⇧Z after typing clobbered state: ${JSON.stringify(rdAfterTypeRedo)}`);
+  // Through autosave + SSE: undo, let the save round-trip, redo must still work.
+  await sleep(1000);
+  await pressLetter(4, "z", 90);
+  await sleep(2000);
+  const rdAfterSseUndo = await ev("window.__piWebNotes.getValue()");
+  assert.ok(!rdAfterSseUndo.includes("FOURTH"), `⌘Z before autosave did not undo: ${JSON.stringify(rdAfterSseUndo)}`);
+  await pressLetter(12, "Z", 90);
+  await sleep(300);
+  const rdAfterSseRedo = await ev("window.__piWebNotes.getValue()");
+  assert.ok(rdAfterSseRedo.includes("FOURTH"), `⌘⇧Z after autosave/SSE did not redo: ${JSON.stringify(rdAfterSseRedo)}`);
+  console.log("PASS  IR ⌘Z undo, ⌘Y redo, ⌘⇧Z redo (incl. inside undoDelay, caret move, redo invalidation, autosave)");
 
   // Cross-frame parent harness: pi-notes:ready + pi-notes:open -> pi-notes:open-result.
   const harnessSrc = `${baseUrl}/?note=${encodeURIComponent(linesRel)}&lines=11-12`;
@@ -1148,7 +1199,7 @@ try {
   assert.equal(openExcl.data.reason, "outside-vault");
   console.log("PASS  cross-frame postMessage bridge (ready, open ok, 404, invalid, excluded)");
 
-  assert.deepEqual(external, [], `unexpected external requests: ${external}`);
+  assert.deepEqual(external, [], `requests left this machine: ${external}`);
   assert.deepEqual(exceptions, [], `JS exceptions: ${exceptions}`);
   assert.deepEqual(consoleErr, [], `console errors: ${consoleErr}`);
   console.log("PASS  zero external requests, zero console errors, zero exceptions");
