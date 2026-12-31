@@ -224,6 +224,73 @@ function stripHostPort(entry) {
   return entry.split(":")[0];
 }
 
+function parsePeerUrl(rawUrl, sourceLabel) {
+  const value = String(rawUrl || "").trim();
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`[pi-web-notes] invalid sync peer URL "${value}" in ${sourceLabel}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`[pi-web-notes] sync peer URL "${value}" in ${sourceLabel} must use http or https`);
+  }
+  return parsed.href;
+}
+
+function normalizePeerEntries(entries, sourceLabel = "syncPeers") {
+  const out = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (typeof entry === "string") {
+      out.push({ name: "server", url: parsePeerUrl(entry, `${sourceLabel}[${i}]`) });
+    } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+      if (typeof entry.url !== "string" || !entry.url.trim()) {
+        throw new Error(`[pi-web-notes] ${sourceLabel}[${i}].url must be a non-empty string`);
+      }
+      const name = typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : "server";
+      out.push({ name, url: parsePeerUrl(entry.url, `${sourceLabel}[${i}].url`) });
+    } else {
+      throw new Error(`[pi-web-notes] ${sourceLabel}[${i}] must be a URL string or { name?, url }`);
+    }
+  }
+  return out;
+}
+
+export function parseSyncPeersSpec(raw) {
+  const entries = [];
+  for (const part of String(raw || "").split(",")) {
+    const item = part.trim();
+    if (!item) continue;
+    const eq = item.indexOf("=");
+    if (eq > 0 && !item.slice(0, eq).includes("://")) {
+      entries.push({ name: item.slice(0, eq).trim(), url: item.slice(eq + 1).trim() });
+    } else {
+      entries.push(item);
+    }
+  }
+  return normalizePeerEntries(entries, "NOTES_SYNC_PEER_URL");
+}
+
+export function loadSyncPeersFromConfigFile(filePath) {
+  const full = resolve(filePath);
+  if (!existsSync(full)) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(full, "utf8"));
+  } catch (err) {
+    throw new Error(`[pi-web-notes] invalid JSON in config file ${full}: ${err.message}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`[pi-web-notes] config file ${full} must contain a JSON object`);
+  }
+  if (parsed.syncPeers === undefined) return [];
+  if (!Array.isArray(parsed.syncPeers)) {
+    throw new Error(`[pi-web-notes] "syncPeers" in ${full} must be an array`);
+  }
+  return normalizePeerEntries(parsed.syncPeers, `${full} syncPeers`);
+}
+
 export function loadConfig(overrides = {}) {
   const envHostEntries = (process.env.NOTES_ALLOWED_HOSTS || "")
     .split(",")
@@ -257,10 +324,25 @@ export function loadConfig(overrides = {}) {
     extraVaults = [];
   }
 
+  let syncPeers;
+  if (overrides.syncPeers !== undefined) {
+    syncPeers = normalizePeerEntries(overrides.syncPeers, "overrides.syncPeers");
+  } else if (process.env.NOTES_SYNC_PEER_URL !== undefined) {
+    syncPeers = parseSyncPeersSpec(process.env.NOTES_SYNC_PEER_URL);
+  } else if (explicitConfigFile !== undefined || overrides.vaultRoot === undefined) {
+    syncPeers = loadSyncPeersFromConfigFile(configFile);
+  } else {
+    syncPeers = [];
+  }
+
+  const vaultRoot = resolve(overrides.vaultRoot ?? process.env.NOTES_VAULT ?? `${homedir()}/Notes`);
+
   return {
     host: overrides.host ?? process.env.NOTES_HOST ?? "127.0.0.1",
     port: Number(overrides.port ?? process.env.NOTES_PORT ?? 30142),
-    vaultRoot: resolve(overrides.vaultRoot ?? process.env.NOTES_VAULT ?? `${homedir()}/Notes`),
+    vaultRoot,
+    syncStatusFile: resolve(overrides.syncStatusFile ?? process.env.NOTES_SYNC_STATUS_FILE ?? join(vaultRoot, ".git", "notes-sync-status.json")),
+    syncPeers,
     configFile,
     extraVaults,
     allowedHosts: new Set(["127.0.0.1", "localhost", "::1", ...envHostnames, ...overrideHostnames]),

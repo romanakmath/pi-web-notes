@@ -15,6 +15,7 @@ import {
 import { createVault, VaultError } from "./vault.mjs";
 import { createPiWebClient, PiWebError } from "./piweb.mjs";
 import { createUrlTitleFetcher, validateTargetUrl } from "./url-title.mjs";
+import { createSyncStatusMonitor } from "./sync-status.mjs";
 import { DEFAULT_MODEL_SPECS, parseInquiryAt, scanInquiries, removeSectionLines, removeSectionsLines } from "../public/inquiry.js";
 import { ARCHIVE_TITLE, appendToArchive, archivePathFor, findTaskBlocks, removeTaskBlocks } from "../public/tasks.js";
 
@@ -259,6 +260,15 @@ export function createNotesServer(overrides = {}) {
     timeoutMs: config.piWebTimeoutMs,
   });
   const fetchUrlTitle = overrides.urlTitleFetcher ?? createUrlTitleFetcher();
+  const syncStatus = createSyncStatusMonitor({
+    vaultRoot: config.vaultRoot,
+    statusFile: config.syncStatusFile,
+    peers: config.syncPeers,
+    peerTimeoutMs: overrides.syncPeerTimeoutMs ?? 3000,
+    peerCacheMs: overrides.syncPeerCacheMs ?? 30000,
+    fetchImpl: overrides.syncFetchImpl ?? fetch,
+    now: overrides.syncNow ?? (() => Date.now()),
+  });
   const sseClients = new Set();
   const watchers = [];
   let debounceTimer = null;
@@ -473,6 +483,13 @@ export function createNotesServer(overrides = {}) {
           },
           { ...sec, ...configCorsHeaders(req) },
         );
+      }
+
+      if (method === "GET" && pathname === "/api/sync-status") {
+        const includePeers = url.searchParams.get("local") !== "1";
+        const refresh = url.searchParams.get("refresh") === "1";
+        const status = await syncStatus.getStatus({ includePeers, refresh });
+        return sendJson(res, 200, status, sec);
       }
 
       if (method === "GET" && pathname === "/api/notes") {

@@ -17,6 +17,11 @@ export async function getConfig() {
   return parseJson(await fetch("./api/config", { cache: "no-store" }));
 }
 
+export async function getSyncStatus({ refresh = false } = {}) {
+  const q = refresh ? "?refresh=1" : "";
+  return parseJson(await fetch(`./api/sync-status${q}`, { cache: "no-store" }));
+}
+
 export async function listNotes({ includeHidden = false, folder = "", sort = "mtime" } = {}) {
   const q = new URLSearchParams();
   if (includeHidden) q.set("includeHidden", "1");

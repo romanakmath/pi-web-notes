@@ -35,6 +35,7 @@ import {
   selectInnermostLineMatches,
 } from "./bridge.js";
 import { createDictationController } from "./dictate.js";
+import { formatSyncIssues } from "./sync-banner.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -62,6 +63,10 @@ const els = {
   themeLabel: $("theme-label"),
   mobileToolbarLabel: $("mobile-toolbar-label"),
   offlineLabel: $("offline-label"),
+  syncBanner: $("sync-banner"),
+  syncBannerText: $("sync-banner-text"),
+  syncBannerRetry: $("sync-banner-retry"),
+  syncBannerDismiss: $("sync-banner-dismiss"),
   banner: $("banner"),
   bannerText: $("banner-text"),
   bannerActions: $("banner-actions"),
@@ -96,6 +101,9 @@ const state = {
   theme: localStorage.getItem("pwn:theme") || "auto",
   queuedPaths: new Set(),
   pendingConflict: null,
+  syncTimer: null,
+  syncDismissedKey: null,
+  syncIssueKey: null,
   saveTimer: null,
   searchTimer: null,
   toastTimer: null,
@@ -193,6 +201,37 @@ function clearBanner() {
   els.bannerText.textContent = "";
   els.bannerActions.replaceChildren();
   state.pendingConflict = null;
+}
+
+function renderSyncBanner(payload) {
+  const issues = formatSyncIssues(payload);
+  if (!issues.length) {
+    state.syncIssueKey = null;
+    state.syncDismissedKey = null;
+    els.syncBanner.hidden = true;
+    els.syncBannerText.textContent = "";
+    delete els.syncBanner.dataset.severity;
+    return;
+  }
+  const key = issues.map((i) => i.key).join("|");
+  state.syncIssueKey = key;
+  if (state.syncDismissedKey === key) {
+    els.syncBanner.hidden = true;
+    return;
+  }
+  const hasError = issues.some((i) => i.severity === "error");
+  els.syncBanner.dataset.severity = hasError ? "error" : "warn";
+  els.syncBannerText.textContent = issues.map((i) => i.text).join(" · ");
+  els.syncBanner.hidden = false;
+}
+
+async function refreshSyncStatus({ refresh = false } = {}) {
+  try {
+    const status = await api.getSyncStatus({ refresh });
+    renderSyncBanner(status);
+  } catch {
+    // Keep any existing sync banner visible on transient poll failure.
+  }
 }
 
 function showBanner(text, actions = []) {
@@ -2190,9 +2229,18 @@ function wireEvents() {
     );
   });
 
+  els.syncBannerRetry?.addEventListener("click", () => {
+    state.syncDismissedKey = null;
+    refreshSyncStatus({ refresh: true });
+  });
+  els.syncBannerDismiss?.addEventListener("click", () => {
+    state.syncDismissedKey = state.syncIssueKey;
+    els.syncBanner.hidden = true;
+  });
   window.addEventListener("resize", applyOutlineVisibility);
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
   window.addEventListener("focus", () => {
+    refreshSyncStatus();
     offline?.flushOutbox({
       onSaved: (item, res) => {
         if (state.activeNote?.path === item.path) state.activeNote.sha256 = res.sha256;
@@ -2262,6 +2310,9 @@ async function boot() {
 
   await Promise.all([refreshNotes(), refreshTags()]);
   connectWatch();
+  refreshSyncStatus();
+  if (state.syncTimer) clearInterval(state.syncTimer);
+  state.syncTimer = setInterval(() => { refreshSyncStatus(); }, 60000);
 
   const last = localStorage.getItem("pwn:lastNote");
   const params = new URLSearchParams(location.search);
