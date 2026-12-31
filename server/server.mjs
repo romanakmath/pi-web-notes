@@ -8,6 +8,7 @@ import {
   VDITOR_ALLOW_PREFIXES,
   ALWAYS_EXCLUDED_NAMES,
   NOTE_EXTENSIONS,
+  ASSET_EXTENSIONS,
   formatDisplayRoot,
   loadConfig,
 } from "./config.mjs";
@@ -456,6 +457,7 @@ export function createNotesServer(overrides = {}) {
             excluded: [...ALWAYS_EXCLUDED_NAMES],
             toggleHidden: ["Trash", "@Trash", ".miaoyan-conflicts"],
             noteExtensions: [...NOTE_EXTENSIONS],
+            assetExtensions: [...ASSET_EXTENSIONS],
             parentOrigins: [...parentOriginSet],
             inquiry: {
               triggerTag: config.inquiryTriggerTag,

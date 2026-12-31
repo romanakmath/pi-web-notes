@@ -1199,6 +1199,83 @@ try {
   assert.equal(openExcl.data.reason, "outside-vault");
   console.log("PASS  cross-frame postMessage bridge (ready, open ok, 404, invalid, excluded)");
 
+  // Relative Markdown links in IR mode: exact encoded path + #L2 jump, dynamic moved-file
+  // fallback, ambiguous disambiguation toast, and broken-link preservation.
+  mkdirSync(join(vaultDir, "10 - Projects"), { recursive: true });
+  const linkSourceOrig = [
+    "# Links",
+    "",
+    "- [Target, note.md](Target%2C%20note.md#L3)",
+    "- [Shifted.md](Shifted.md)",
+    "- [Archived](../Archived%20tasks.md)",
+    "- [Missing](Definitely%20missing.md)",
+    "",
+  ].join("\n");
+  writeFileSync(join(vaultDir, "World-perspectives/Link Source.md"), linkSourceOrig, "utf8");
+  writeFileSync(join(vaultDir, "World-perspectives/Target, note.md"), "# Target\n\nSecond line target\n", "utf8");
+  writeFileSync(join(vaultDir, "10 - Projects/Shifted.md"), "# Shifted\n\nFound dynamically\n", "utf8");
+  writeFileSync(join(vaultDir, "World-perspectives/Archived tasks.md"), "# WP archive\n", "utf8");
+  writeFileSync(join(vaultDir, "10 - Projects/Archived tasks.md"), "# Projects archive\n", "utf8");
+
+  await cdp("Page.navigate", { url: `${baseUrl}/?note=${encodeURIComponent("World-perspectives/Link Source.md")}` });
+  for (let i = 0; i < 60; i++) {
+    const p = await ev("window.__piWebNotes?.getState?.().activePath");
+    if (p === "World-perspectives/Link Source.md") break;
+    await sleep(150);
+  }
+  await sleep(300);
+
+  const clickLinkByText = async (label) => {
+    const clicked = await ev(`(() => {
+      const nodes = [...document.querySelectorAll('.vditor-ir [data-type="a"]')];
+      const node = nodes.find((n) => n.textContent.includes(${JSON.stringify(label)}));
+      if (!node) return false;
+      const target = node.querySelector('.vditor-ir__link') || node;
+      target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    assert.equal(clicked, true, `could not find IR link containing ${label}`);
+  };
+
+  // 1. Exact relative link with encoded comma & space + #L3 line jump.
+  await clickLinkByText("Target, note.md");
+  for (let i = 0; i < 40; i++) {
+    if ((await ev("window.__piWebNotes.getState().activePath")) === "World-perspectives/Target, note.md") break;
+    await sleep(100);
+  }
+  assert.equal(await ev("window.__piWebNotes.getState().activePath"), "World-perspectives/Target, note.md");
+  assert.ok((await ev("location.search")).includes("lines=3"), `expected lines=3 in URL search, got: ${await ev("location.search")}`);
+  assert.equal(readFileSync(join(vaultDir, "World-perspectives/Link Source.md"), "utf8"), linkSourceOrig);
+
+  // 2. Moved file fallback (note actually lives in `10 - Projects/Shifted.md`).
+  await ev('window.__piWebNotes.openNote("World-perspectives/Link Source.md")');
+  await sleep(250);
+  await clickLinkByText("Shifted.md");
+  for (let i = 0; i < 40; i++) {
+    if ((await ev("window.__piWebNotes.getState().activePath")) === "10 - Projects/Shifted.md") break;
+    await sleep(100);
+  }
+  assert.equal(await ev("window.__piWebNotes.getState().activePath"), "10 - Projects/Shifted.md");
+  const movedToast = await ev('document.getElementById("toast")?.textContent || ""');
+  assert.ok(movedToast.includes("Moved"), `expected Moved toast, got: ${JSON.stringify(movedToast)}`);
+
+  // 3. Ambiguous missing link keeps active note open and renders disambiguation buttons.
+  await ev('window.__piWebNotes.openNote("World-perspectives/Link Source.md")');
+  await sleep(250);
+  await clickLinkByText("Archived");
+  await sleep(300);
+  assert.equal(await ev("window.__piWebNotes.getState().activePath"), "World-perspectives/Link Source.md");
+  const ambigBtns = await ev('[...document.querySelectorAll("#toast .toast-action")].map((b) => b.textContent)');
+  assert.deepEqual(ambigBtns, ["10 - Projects/Archived tasks.md", "World-perspectives/Archived tasks.md"]);
+
+  // 4. Genuinely missing link keeps active note open and shows Broken link toast.
+  await clickLinkByText("Missing");
+  await sleep(300);
+  assert.equal(await ev("window.__piWebNotes.getState().activePath"), "World-perspectives/Link Source.md");
+  const brokenToast = await ev('document.getElementById("toast")?.textContent || ""');
+  assert.ok(brokenToast.includes("Broken link"), `expected Broken link toast, got: ${JSON.stringify(brokenToast)}`);
+  console.log("PASS  relative Markdown links in IR (encoded+lines, moved fallback, ambiguous picker, broken link)");
+
   assert.deepEqual(external, [], `requests left this machine: ${external}`);
   assert.deepEqual(exceptions, [], `JS exceptions: ${exceptions}`);
   assert.deepEqual(consoleErr, [], `console errors: ${consoleErr}`);

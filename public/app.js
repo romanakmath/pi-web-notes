@@ -21,7 +21,9 @@ import {
 } from "./paste.js";
 import {
   allowedParentOrigins,
+  buildNoteUrl,
   extraVaultIds,
+  findNoteLinkCandidates,
   formatLineRange,
   lineRangeToOffsets,
   newNotePromptLabel,
@@ -29,6 +31,7 @@ import {
   parseLineRange,
   primaryRootLabel,
   renameNotePromptLabel,
+  resolveRelativeLink,
   selectInnermostLineMatches,
 } from "./bridge.js";
 import { createDictationController } from "./dictate.js";
@@ -272,6 +275,13 @@ function buildVditor(mode) {
       height: "100%",
       theme: t === "dark" ? "dark" : "classic",
       cache: { enable: false }, // single draft owner (never fight dirty flag or IndexedDB)
+      link: {
+        isOpen: false,
+        click(el) {
+          const raw = el?.tagName === "A" ? el.getAttribute("href") : el?.textContent;
+          if (raw) openMarkdownLink(raw);
+        },
+      },
       outline: { enable: state.outlineOpen && !isMobile(), position: "right" },
       preview: {
         math: { engine: "KaTeX" },
@@ -640,7 +650,7 @@ function showMissingNoteState(path, err) {
   renderNoteList();
 }
 
-async function openNote(path, { forceReload = false, lines = null } = {}) {
+async function openNote(path, { forceReload = false, lines = null, prefetchedNote = null } = {}) {
   const parsedLines = parseLineRange(lines);
   if (!forceReload && state.dirty && state.activeNote && state.activeNote.path !== path) {
     await saveCurrentNote();
@@ -678,7 +688,7 @@ async function openNote(path, { forceReload = false, lines = null } = {}) {
 
   let note;
   try {
-    note = await api.readNote(path);
+    note = prefetchedNote || (await api.readNote(path));
     await offline?.putCachedNote(note);
   } catch (err) {
     const cached = err?.status === 404 ? null : await offline?.getCachedNote(path);
@@ -748,6 +758,125 @@ async function openNote(path, { forceReload = false, lines = null } = {}) {
     });
   }
   return { ok: true, relPath: note.path, status: 200, highlighted: jump.highlighted, clamped: !!jump.clamped };
+}
+
+function extractEditorLinkHref(eventTarget) {
+  const editor = $("editor");
+  if (!editor || !eventTarget?.closest) return null;
+  const anchor = eventTarget.closest("a[href]");
+  if (anchor && editor.contains(anchor)) return anchor.getAttribute("href");
+  const irLink = eventTarget.closest('.vditor-ir [data-type="a"]');
+  if (irLink && editor.contains(irLink)) {
+    return irLink.querySelector(":scope > .vditor-ir__marker--link")?.textContent || null;
+  }
+  return null;
+}
+
+async function resolveNoteLinkTarget(target) {
+  if (state.activeNote && target.relPath.normalize("NFC") === state.activeNote.path.normalize("NFC")) {
+    return { status: "same-note", relPath: state.activeNote.path };
+  }
+  try {
+    const note = await api.readNote(target.relPath);
+    return { status: "ok", relPath: note.path, displayPath: note.displayPath || note.path, moved: false, note };
+  } catch (err) {
+    if (err?.status !== 404) return { status: "error", error: err };
+  }
+  let notes = state.allNotes;
+  try {
+    const fresh = await api.listNotes({ includeHidden: state.includeHidden, folder: "all", sort: "name" });
+    notes = fresh.notes || [];
+    state.allNotes = notes;
+  } catch {}
+  const matches = findNoteLinkCandidates(target, notes, state.config);
+  if (matches.length === 1) {
+    return { status: "ok", relPath: matches[0].path, displayPath: matches[0].displayPath || matches[0].path, moved: true, note: null };
+  }
+  if (matches.length > 1) return { status: "ambiguous", matches };
+  return { status: "missing" };
+}
+
+function showAmbiguousLinkToast(label, matches, lines, { newTab = false } = {}) {
+  const shown = matches.slice(0, 4);
+  const extra = matches.length - shown.length;
+  const suffix = extra > 0 ? ` (+${extra} more)` : "";
+  showToast(`Multiple matches for "${label}"${suffix}:`, {
+    duration: 9000,
+    actions: shown.map((m) =>
+      newTab
+        ? { label: m.displayPath || m.path, href: buildNoteUrl(m.path, lines, location.href) }
+        : { label: m.displayPath || m.path, onClick: () => openNote(m.path, { lines }) },
+    ),
+  });
+}
+
+async function openMarkdownLink(rawHref, { newTab = false } = {}) {
+  if (!state.activeNote) return;
+  const target = resolveRelativeLink(rawHref, state.activeNote.path, state.config);
+  if (target.kind === "anchor") return;
+  if (target.kind === "external") {
+    window.open(target.href, "_blank", "noopener");
+    return;
+  }
+  if (target.kind === "asset") {
+    window.open(target.url, "_blank", "noopener");
+    return;
+  }
+  if (target.kind === "blocked") {
+    showToast(`Blocked link (${target.reason}): ${target.attempted || rawHref}`, { duration: 4500 });
+    return;
+  }
+  if (target.kind === "invalid") {
+    showToast(`Invalid link path: ${target.attempted || rawHref}`, { duration: 4500 });
+    return;
+  }
+  if (target.kind === "unsupported") {
+    showToast(`Unsupported link target: ${target.relPath}`, { duration: 4500 });
+    return;
+  }
+
+  const label = target.tailPath?.split("/").pop() || target.relPath;
+  if (newTab) {
+    const exactNfc = target.relPath.normalize("NFC");
+    const knownExact =
+      state.activeNote.path.normalize("NFC") === exactNfc ||
+      state.allNotes.some((n) => n?.path?.normalize("NFC") === exactNfc);
+    if (knownExact) {
+      window.open(buildNoteUrl(target.relPath, target.lines, location.href), "_blank", "noopener");
+      return;
+    }
+    const res = await resolveNoteLinkTarget(target);
+    if (res.status === "ok" || res.status === "same-note") {
+      const prefix = res.moved ? `Moved: ${res.displayPath}` : res.displayPath || res.relPath;
+      showToast(prefix, {
+        duration: 7000,
+        actions: [{ label: "Open tab", href: buildNoteUrl(res.relPath, target.lines, location.href) }],
+      });
+    } else if (res.status === "ambiguous") {
+      showAmbiguousLinkToast(label, res.matches, target.lines, { newTab: true });
+    } else if (res.status === "missing") {
+      showToast(`Broken link: ${target.relPath} (not found)`, { duration: 5000 });
+    } else {
+      showToast(`Cannot open link: ${res.error?.message || "error"}`, { duration: 4500 });
+    }
+    return;
+  }
+
+  const res = await resolveNoteLinkTarget(target);
+  if (res.status === "same-note") {
+    await openNote(res.relPath, { lines: target.lines });
+  } else if (res.status === "ok") {
+    await openNote(res.relPath, { lines: target.lines, prefetchedNote: res.note || null });
+    if (res.moved) {
+      showToast(`Moved → opened ${res.displayPath}`, { duration: 4500 });
+    }
+  } else if (res.status === "ambiguous") {
+    showAmbiguousLinkToast(label, res.matches, target.lines);
+  } else if (res.status === "missing") {
+    showToast(`Broken link: ${target.relPath} (not found)`, { duration: 5000 });
+  } else {
+    showToast(`Cannot open link: ${res.error?.message || "error"}`, { duration: 4500 });
+  }
 }
 
 function markDirty() {
@@ -1797,6 +1926,21 @@ function wireEvents() {
   els.sidebarBackdrop.addEventListener("click", () => setSidebarCollapsed(true));
   els.newNoteBtn.addEventListener("click", createNewNoteFlow);
   els.noteTitle.addEventListener("click", renameNoteFlow);
+  const editorEl = $("editor");
+  if (editorEl) {
+    const onEditorNewTabLink = (e) => {
+      if (e.defaultPrevented || e.shiftKey || e.altKey) return;
+      if (e.type === "click" && (!((e.metaKey || e.ctrlKey) && e.button === 0))) return;
+      if (e.type === "auxclick" && e.button !== 1) return;
+      const raw = extractEditorLinkHref(e.target);
+      if (!raw) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openMarkdownLink(raw, { newTab: true });
+    };
+    editorEl.addEventListener("click", onEditorNewTabLink, true);
+    editorEl.addEventListener("auxclick", onEditorNewTabLink, true);
+  }
   if (els.dictateBtn) {
     els.dictateBtn.addEventListener("mousedown", (e) => {
       e.preventDefault();

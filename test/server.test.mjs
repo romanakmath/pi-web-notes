@@ -611,6 +611,7 @@ test("GET /api/config exposes noteExtensions and scopes CORS to allowed parent o
     assert.equal(allowed.headers.get("vary"), "Origin");
     const cfg = await allowed.json();
     assert.ok(Array.isArray(cfg.noteExtensions) && cfg.noteExtensions.includes(".md"));
+    assert.ok(Array.isArray(cfg.assetExtensions) && cfg.assetExtensions.includes(".pdf") && cfg.assetExtensions.includes(".png"));
     assert.deepEqual(cfg.parentOrigins, ["http://127.0.0.1:30141"]);
 
     const denied = await fetch(`${base}/api/config`, {

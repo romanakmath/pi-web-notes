@@ -238,3 +238,232 @@ export function lineRangeToOffsets(text, range) {
   }
   return { startOffset, endOffset, startLine, endLine, totalLines, clamped };
 }
+
+function safeDecodeUri(str) {
+  try {
+    return decodeURIComponent(str);
+  } catch {
+    return str;
+  }
+}
+
+function dirnamePosix(relPath) {
+  const slash = relPath.lastIndexOf("/");
+  return slash >= 0 ? relPath.slice(0, slash) : "";
+}
+
+function basenamePosix(relPath) {
+  const slash = relPath.lastIndexOf("/");
+  return slash >= 0 ? relPath.slice(slash + 1) : relPath;
+}
+
+/**
+ * Matches server/server.mjs `routeVault`: extra vaults prefix UI paths with `<id>/`;
+ * primary-vault notes use bare relative paths.
+ */
+export function vaultContextForPath(uiPath, config) {
+  const str = String(uiPath || "").normalize("NFC");
+  const slash = str.indexOf("/");
+  const head = slash >= 0 ? str.slice(0, slash) : str;
+  const extras = extraVaultIds(config);
+  const id = extras.find((v) => v.normalize("NFC") === head) ?? null;
+  if (id) {
+    return {
+      vaultId: id,
+      vaultPrefix: `${id}/`,
+      relInVault: slash >= 0 ? str.slice(slash + 1) : "",
+    };
+  }
+  return { vaultId: null, vaultPrefix: "", relInVault: str };
+}
+
+function normalizePosixSegments(baseDir, rawRel) {
+  const isRootAbs = rawRel.startsWith("/");
+  const stack = !isRootAbs && baseDir ? baseDir.split("/").filter(Boolean) : [];
+  for (const part of rawRel.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (stack.length === 0) return { ok: false, reason: "outside-vault" };
+      stack.pop();
+      continue;
+    }
+    stack.push(part);
+  }
+  if (stack.length === 0) return { ok: false, reason: "invalid" };
+  return { ok: true, rel: stack.join("/") };
+}
+
+function stripLeadingRelativePrefixes(decodedPath) {
+  const parts = decodedPath.split("/");
+  let i = 0;
+  while (i < parts.length && (parts[i] === "" || parts[i] === "." || parts[i] === "..")) i++;
+  return parts.slice(i).join("/");
+}
+
+/**
+ * Resolves a Markdown link href relative to the active note's directory inside its vault.
+ * Keeps extra vaults isolated and reuses `/api/config` rules (`excluded`, `noteExtensions`,
+ * `assetExtensions`) so the client never duplicates vault configuration.
+ */
+export function resolveRelativeLink(rawHref, activeNotePath, config) {
+  let trimmed = String(rawHref ?? "").trim();
+  if (trimmed.length >= 2 && trimmed.startsWith("<") && trimmed.endsWith(">")) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (!trimmed) return { kind: "invalid", reason: "empty", attempted: "" };
+  if (trimmed.includes("\0")) return { kind: "invalid", reason: "invalid-path", attempted: trimmed };
+  if (trimmed.startsWith("#")) return { kind: "anchor", fragment: trimmed.slice(1) };
+
+  const hashIdx = trimmed.indexOf("#");
+  const fragment = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : "";
+  const noHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const qIdx = noHash.indexOf("?");
+  const rawPath = qIdx >= 0 ? noHash.slice(0, qIdx) : noHash;
+  if (!rawPath) return { kind: "anchor", fragment };
+
+  const lower = rawPath.toLowerCase();
+  if (/^(javascript|vbscript|data|blob):/.test(lower)) {
+    return { kind: "blocked", reason: "unsafe-scheme", attempted: trimmed };
+  }
+  if (/^(https?|mailto|tel):/.test(lower)) {
+    return { kind: "external", href: trimmed };
+  }
+  if (rawPath.startsWith("//")) {
+    return { kind: "external", href: `https:${trimmed}` };
+  }
+  if (lower.startsWith("file:")) {
+    try {
+      const u = new URL(rawPath);
+      if (u.protocol !== "file:" || u.hostname) {
+        return { kind: "blocked", reason: "outside-vault", attempted: trimmed };
+      }
+      const norm = normalizeOpenRequest({ absPath: safeDecodeUri(u.pathname).normalize("NFC"), lines: fragment }, config);
+      if (!norm.ok) return { kind: "blocked", reason: norm.reason || "outside-vault", attempted: trimmed };
+      const ctx = vaultContextForPath(norm.relPath, config);
+      return {
+        kind: "note",
+        relPath: norm.relPath,
+        vaultId: ctx.vaultId,
+        vaultPrefix: ctx.vaultPrefix,
+        rawRel: null,
+        tailPath: basenamePosix(norm.relPath),
+        lines: norm.lines,
+        attempted: trimmed,
+      };
+    } catch {
+      return { kind: "invalid", reason: "invalid-url", attempted: trimmed };
+    }
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawPath)) {
+    return { kind: "blocked", reason: "unsupported-scheme", attempted: trimmed };
+  }
+
+  const decodedPath = safeDecodeUri(rawPath).normalize("NFC");
+  if (!decodedPath || decodedPath.includes("\0") || decodedPath.includes("\\")) {
+    return { kind: "invalid", reason: "invalid-path", attempted: decodedPath || trimmed };
+  }
+
+  const ctx = vaultContextForPath(activeNotePath, config);
+  const baseDir = dirnamePosix(ctx.relInVault);
+  const resolved = normalizePosixSegments(baseDir, decodedPath);
+  if (!resolved.ok) {
+    return { kind: "blocked", reason: resolved.reason, attempted: decodedPath };
+  }
+
+  const excluded = new Set((config?.excluded || []).map((s) => String(s).normalize("NFC")));
+  if (resolved.rel.split("/").some((seg) => excluded.has(seg))) {
+    return { kind: "blocked", reason: "outside-vault", attempted: decodedPath };
+  }
+
+  const noteExts = new Set((config?.noteExtensions || [".md", ".markdown", ".txt"]).map((e) => e.toLowerCase()));
+  const assetExts = new Set((config?.assetExtensions || []).map((e) => e.toLowerCase()));
+  const ext = extOf(resolved.rel);
+  const fullRelPath = `${ctx.vaultPrefix}${resolved.rel}`;
+
+  if (noteExts.has(ext)) {
+    return {
+      kind: "note",
+      relPath: fullRelPath,
+      vaultId: ctx.vaultId,
+      vaultPrefix: ctx.vaultPrefix,
+      rawRel: decodedPath,
+      tailPath: stripLeadingRelativePrefixes(decodedPath),
+      lines: parseLineRange(fragment),
+      attempted: decodedPath,
+    };
+  }
+  if (assetExts.has(ext)) {
+    return {
+      kind: "asset",
+      relPath: fullRelPath,
+      url: `./api/asset?note=${encodeURIComponent(activeNotePath)}&ref=${encodeURIComponent(noHash)}`,
+    };
+  }
+  return { kind: "unsupported", relPath: fullRelPath, ext, attempted: decodedPath };
+}
+
+/**
+ * Dynamic fallback when a note link's exact relative path returns 404 (e.g. a file shifted
+ * to another folder). Searches only within the same vault and never guesses silently:
+ * returns exact-case/NFC, vault-root, suffix, or basename tier matches sorted deterministically.
+ */
+export function findNoteLinkCandidates(target, notes, config) {
+  if (!target || target.kind !== "note" || !Array.isArray(notes) || !notes.length) return [];
+  const sameVault = notes.filter((n) => n?.path && vaultContextForPath(n.path, config).vaultId === target.vaultId);
+  if (!sameVault.length) return [];
+
+  const fold = (s) => String(s || "").normalize("NFC").toLowerCase();
+  const dedupAndSort = (arr) => {
+    const seen = new Set();
+    const out = [];
+    for (const n of arr) {
+      const key = n.path.normalize("NFC");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(n);
+    }
+    return out.sort((a, b) => (a.displayPath || a.path).localeCompare(b.displayPath || b.path, undefined, { sensitivity: "base" }));
+  };
+
+  // Tier 1: exact UI path (handles case or NFC/NFD normalization mismatch).
+  const targetFold = fold(target.relPath);
+  const exact = sameVault.filter((n) => fold(n.path) === targetFold);
+  if (exact.length) return dedupAndSort(exact);
+
+  // Tier 2: link written relative to the active vault's root instead of the note's directory.
+  if (target.rawRel && !target.rawRel.split("/").includes("..")) {
+    const cleanRootRel = target.rawRel.replace(/^(?:\.\/|\/)+/, "");
+    if (cleanRootRel) {
+      const rootFold = fold(`${target.vaultPrefix}${cleanRootRel}`);
+      const rootMatches = sameVault.filter((n) => fold(n.path) === rootFold);
+      if (rootMatches.length) return dedupAndSort(rootMatches);
+    }
+  }
+
+  // Tier 3: relative subpath suffix (e.g. `Sub/Note.md` moved to `Archive/Sub/Note.md`).
+  const tail = String(target.tailPath || "").normalize("NFC").replace(/^\/+/, "");
+  if (tail && tail.includes("/")) {
+    const suffix = `/${fold(tail)}`;
+    const suffixMatches = sameVault.filter((n) => fold(n.path).endsWith(suffix));
+    if (suffixMatches.length) return dedupAndSort(suffixMatches);
+  }
+
+  // Tier 4: unique or ambiguous basename match anywhere inside the same vault.
+  const base = fold(basenamePosix(tail || target.relPath));
+  if (!base) return [];
+  const baseMatches = sameVault.filter((n) => fold(basenamePosix(n.path)) === base);
+  return dedupAndSort(baseMatches);
+}
+
+/**
+ * Builds a shareable/new-tab note URL preserving the current app mount path (`/` or `/notes/`).
+ */
+export function buildNoteUrl(relPath, lines = null, baseHref = "") {
+  const u = new URL(baseHref);
+  u.search = "";
+  u.hash = "";
+  u.searchParams.set("note", relPath);
+  const lineParam = formatLineRange(lines);
+  if (lineParam) u.searchParams.set("lines", lineParam);
+  return u.toString();
+}

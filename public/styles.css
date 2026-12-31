@@ -538,6 +538,7 @@ html, body {
   z-index: 60;
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   max-width: min(520px, calc(100vw - 32px));
   background: #1b2029;
